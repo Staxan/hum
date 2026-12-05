@@ -15,8 +15,16 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import catalog, connector, favorites
-from .model_check import probe_model
+try:  # обычная загрузка плагина — пакетом
+    from . import catalog, connector, favorites, rules, watcher
+    from .model_check import probe_model
+except ImportError:  # прямой импорт модуля: отладочный запуск и тесты
+    import catalog  # type: ignore
+    import connector  # type: ignore
+    import favorites  # type: ignore
+    import rules  # type: ignore
+    import watcher  # type: ignore
+    from model_check import probe_model  # type: ignore
 
 HOST = "127.0.0.1"
 # Порт по умолчанию — 8780. НЕ используем диапазон 8644-8648: его целиком занимают
@@ -80,13 +88,20 @@ def get_catalog(force: bool = False) -> Dict[str, Any]:
                 return stale
             return {"models": [], "sources": {"page_metadata": False, "api_models": False,
                                               "errors": [str(data)]}}
+        # Пустой ответ (UnoRouter ответил 403 или сменил разметку) не должен затирать
+        # уже загруженный каталог: иначе таблица внезапно пустеет на ровном месте.
+        if not (data.get("models") or []) and _CATALOG_CACHE["data"]:
+            stale = dict(_CATALOG_CACHE["data"])
+            stale["stale"] = True
+            stale["sources"] = data.get("sources") or stale.get("sources") or {}
+            return stale
         _CATALOG_CACHE["at"] = now
         _CATALOG_CACHE["data"] = data
         return data
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hum/0.1"
+    server_version = "hum/0.2"
 
     def log_message(self, format: str, *args: Any) -> None:  # тише в логах gateway
         pass
@@ -150,6 +165,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"agents": agents})
         if route == "/api/health":
             return self._send_json({"ok": True, "port": PORT, "has_key": bool(api_key())})
+
+        # ── правила автопереключения ──────────────────────────────────
+        if route == "/api/rules":
+            data = rules.snapshot()
+            data["watcher"] = watcher.is_running()
+            return self._send_json(data)
+        if route.startswith("/api/rules/"):
+            parts = [p for p in route.split("/") if p]
+            if len(parts) == 3:  # /api/rules/<id>
+                try:
+                    rule = rules.get_rule(int(parts[2]))
+                except ValueError:
+                    return self._send_json({"ok": False, "error": "Некорректный id"}, 400)
+                if not rule:
+                    return self._send_json({"ok": False, "error": "Правило не найдено"}, 404)
+                return self._send_json({"ok": True, "rule": rule,
+                                        "bindings": rules.list_bindings(rule["id"])})
+        if route == "/api/journal":
+            limit = int(query.get("limit", ["200"])[0] or 200)
+            profile = (query.get("profile", [""])[0] or "").strip() or None
+            return self._send_json({"ok": True, "items": rules.list_journal(limit, profile)})
+        if route == "/api/events":
+            since = int(query.get("since", ["0"])[0] or 0)
+            return self._send_json({"ok": True, "items": rules.list_events(since)})
         self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -173,6 +212,15 @@ class Handler(BaseHTTPRequestHandler):
                 r_ok, restart_msg = connector.restart_profile(profile_id)
                 result["restarted"] = r_ok
                 result["restart_message"] = restart_msg
+            # Мастер передаёт правило: подключаем его к этому агенту. Само правило
+            # универсальное и может быть применено к любому числу профилей.
+            rule_id = body.get("rule_id")
+            if rule_id:
+                try:
+                    rules.bind(int(rule_id), profile_id)
+                    result["rule_id"] = int(rule_id)
+                except (ValueError, TypeError) as exc:
+                    result["rule_error"] = str(exc)
             return self._send_json({"ok": True, **result})
 
         if route == "/api/check":
@@ -185,6 +233,66 @@ class Handler(BaseHTTPRequestHandler):
             state = favorites.toggle(model_id)
             return self._send_json({"ok": True, "model": model_id, "favorite": state})
 
+        # ── правила автопереключения ──────────────────────────────────
+        if route == "/api/rules":
+            try:
+                rule = rules.create_rule(body)
+            except ValueError as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+            return self._send_json({"ok": True, "rule": rule})
+
+        if route.startswith("/api/rules/"):
+            parts = [p for p in route.split("/") if p]
+            if len(parts) == 4 and parts[3] == "bind":
+                try:
+                    return self._send_json(rules.bind(int(parts[2]), str(body.get("profile") or "")))
+                except (ValueError, TypeError) as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, 400)
+            if len(parts) == 4 and parts[3] == "unbind":
+                removed = rules.unbind(int(parts[2]), str(body.get("profile") or ""))
+                return self._send_json({"ok": removed})
+            if len(parts) == 4 and parts[3] == "confirm":
+                result = watcher.confirm_pending(int(parts[2]), str(body.get("profile") or ""))
+                return self._send_json(result, 200 if result.get("ok") else 400)
+
+        if route == "/api/events/read":
+            rules.mark_events_read([int(i) for i in (body.get("ids") or [])])
+            return self._send_json({"ok": True})
+
+        self.send_error(404)
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        """Изменение правила: применяется на следующей проверке наблюдателя."""
+        parsed = urlparse(self.path)
+        route = parsed.path
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        except Exception:
+            return self._send_json({"ok": False, "error": "Некорректный JSON"}, 400)
+
+        if route.startswith("/api/rules/"):
+            parts = [p for p in route.split("/") if p]
+            if len(parts) == 3:
+                try:
+                    rule = rules.update_rule(int(parts[2]), body)
+                except (ValueError, TypeError) as exc:
+                    return self._send_json({"ok": False, "error": str(exc)}, 400)
+                return self._send_json({"ok": True, "rule": rule})
+        self.send_error(404)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        """Удаление правила вместе с привязками."""
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route.startswith("/api/rules/"):
+            parts = [p for p in route.split("/") if p]
+            if len(parts) == 3:
+                try:
+                    removed = rules.delete_rule(int(parts[2]))
+                except ValueError:
+                    return self._send_json({"ok": False, "error": "Некорректный id"}, 400)
+                return self._send_json({"ok": removed})
         self.send_error(404)
 
 
@@ -196,4 +304,6 @@ def start(port: Optional[int] = None) -> ThreadingHTTPServer:
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
+    # Наблюдатель за ценами — один на систему (защита файловой блокировкой).
+    watcher.start()
     return httpd

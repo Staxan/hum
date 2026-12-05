@@ -257,25 +257,9 @@ function openDropdown(btn, modelId) {
     const agent = item.dataset.agent;
     const model = item.dataset.model;
     dd.remove();
-    btn.disabled = true; btn.textContent = 'Подключаю…';
-    try {
-      const r = await fetch('/api/connect', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, profile: agent, restart: true }),
-      }).then((x) => x.json());
-      if (r.ok) {
-        btn.classList.add('ok'); btn.textContent = 'Подключено';
-        toast(`${r.label}: ${model} подключена, gateway перезапущен`, 'ok');
-        await loadAgents();
-        render();
-      } else {
-        btn.classList.add('bad'); btn.textContent = 'Ошибка';
-        toast(r.error || 'Не удалось подключить', 'err');
-      }
-    } catch (e) {
-      btn.classList.add('bad'); btn.textContent = 'Ошибка';
-      toast('Подключение не прошло: ' + e.message, 'err');
-    }
+    // Подключение не происходит сразу: мастер решает, подключать как есть
+    // или с правилом автопереключения по цене.
+    openWizard(model, agent);
   });
 }
 
@@ -355,8 +339,400 @@ $('#btn-checkall').addEventListener('click', async (e) => {
   toast(`Готово: работают ${ok}, не отвечают ${fail}`, fail ? 'err' : 'ok');
 });
 
+/* ── правила автопереключения ──────────────────────────────────────── */
+state.rules = [];
+state.bindings = [];
+
+const MODE_LABELS = {
+  reserve: 'Переключение на дешёвую',
+  pause: 'Пауза (страховочная модель)',
+  notify: 'Только уведомление',
+};
+const EVENT_LABELS = {
+  created: 'правило создано',
+  updated: 'правило изменено',
+  deleted: 'правило удалено',
+  bound: 'подключено к агенту',
+  notify: 'ждёт подтверждения',
+  switch: 'переключение',
+  switch_confirmed: 'переключение подтверждено',
+  return: 'возврат модели',
+  cancel_pending: 'цена вернулась',
+  confirmed_noop: 'оставлено как есть',
+  error: 'ошибка',
+};
+
+async function apiJson(url, method, body) {
+  const opts = { method: method || 'GET', headers: { 'Content-Type': 'application/json' } };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  const r = await fetch(url, opts);
+  let data = {};
+  try { data = await r.json(); } catch (e) { data = { ok: false, error: 'Ответ не JSON' }; }
+  if (!r.ok && data.error === undefined) data.error = 'HTTP ' + r.status;
+  return data;
+}
+
+async function loadRules() {
+  try {
+    const d = await apiJson('/api/rules');
+    state.rules = d.rules || [];
+    state.bindings = d.bindings || [];
+  } catch (e) { state.rules = []; state.bindings = []; }
+  const badge = $('#rules-badge');
+  if (badge) {
+    badge.hidden = state.rules.length === 0;
+    badge.textContent = String(state.rules.length);
+  }
+}
+
+function modelOptions(selected) {
+  const list = state.models.filter((m) => m.type === 'text');
+  return list.map((m) => `<option value="${esc(m.id)}"${m.id === selected ? ' selected' : ''}>` +
+    `${esc(m.id)} — ${fmtPrice(m.input_price)}/${fmtPrice(m.output_price)}</option>`).join('');
+}
+
+function ruleFormHtml(rule, targetModel) {
+  const r = rule || {};
+  return `
+    <div class="form-grid">
+      <label class="field">Название правила
+        <input id="rf-name" value="${esc(r.name || '')}" placeholder="Например: Экономный режим">
+      </label>
+      <label class="field">Переключать на
+        <select id="rf-switch"><option value="">— выберите модель —</option>${modelOptions(r.switch_model || '')}</select>
+      </label>
+      <label class="field">Порог входа, $ за 1M
+        <input id="rf-in" type="number" min="0" step="0.01" value="${r.max_in === null || r.max_in === undefined ? '' : r.max_in}">
+      </label>
+      <label class="field">Порог выхода, $ за 1M
+        <input id="rf-out" type="number" min="0" step="0.01" value="${r.max_out === null || r.max_out === undefined ? '' : r.max_out}">
+      </label>
+      <label class="field">При превышении
+        <select id="rf-mode">
+          <option value="reserve"${r.mode === 'reserve' ? ' selected' : ''}>Переключить на дешёвую</option>
+          <option value="pause"${r.mode === 'pause' ? ' selected' : ''}>Пауза (страховочная модель)</option>
+          <option value="notify"${r.mode === 'notify' ? ' selected' : ''}>Только уведомление</option>
+        </select>
+      </label>
+      <label class="field">Проверять каждые, мин
+        <input id="rf-interval" type="number" min="1" step="1" value="${r.interval_min || 15}">
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" id="rf-notify"${r.notify ? ' checked' : ''}> Уведомлять перед переключением и ждать подтверждения</label>
+    <div class="hint">Целевая модель: <b>${esc(targetModel || r.target_model || '')}</b></div>`;
+}
+
+function readRuleForm(root, targetModel, autoRestart) {
+  const val = (sel) => { const el = root.querySelector(sel); return el ? el.value : ''; };
+  const num = (sel) => { const v = val(sel).trim(); return v === '' ? null : Number(v); };
+  return {
+    name: val('#rf-name').trim(),
+    target_model: targetModel,
+    switch_model: val('#rf-switch').trim(),
+    max_in: num('#rf-in'),
+    max_out: num('#rf-out'),
+    mode: val('#rf-mode') || 'notify',
+    interval_min: Number(val('#rf-interval') || 15),
+    notify: root.querySelector('#rf-notify') ? root.querySelector('#rf-notify').checked : true,
+    auto_restart: autoRestart === undefined ? true : !!autoRestart,
+  };
+}
+
+function showModal(html, cls) {
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="backdrop"><div class="modal ${cls || ''}">${html}</div></div>`;
+  const backdrop = root.querySelector('.backdrop');
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
+  root.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeModal));
+}
+function closeModal() { $('#modal-root').innerHTML = ''; }
+
+/* Мастер подключения: модель + агент + правило */
+async function openWizard(modelId, agentId) {
+  await loadRules();
+  const agent = state.agents.find((a) => a.id === agentId) ||
+    { id: agentId, label: agentId, model: '' };
+  showModal(`
+    <div class="modal-head"><h2>Подключение модели</h2><button class="icon" data-close>×</button></div>
+    <div class="modal-body">
+      <div class="summary">
+        <div><span class="lbl">Модель</span><b>${esc(modelId)}</b></div>
+        <div><span class="lbl">Агент</span><b>${esc(agent.label || agent.id)}</b>
+          <span class="muted"> · сейчас: ${esc(agent.model || 'не задана')}</span></div>
+      </div>
+      <label class="field">Правило автопереключения
+        <select id="wz-rule">
+          <option value="">— без правила —</option>
+          <option value="new">+ Новое правило</option>
+          ${state.rules.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}
+        </select>
+      </label>
+      <div id="wz-fields" hidden></div>
+      <label class="check"><input type="checkbox" id="wz-restart" checked> Перезагрузить Hermes после подключения</label>
+      <div class="hint">Перезагрузка затрагивает все gateway сразу — агенты не отвечают 10–30 секунд.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Отмена</button>
+      <button class="btn primary" id="wz-go">Подключить</button>
+    </div>`, 'wide');
+
+  const sel = $('#wz-rule');
+  const fields = $('#wz-fields');
+  const renderFields = () => {
+    const v = sel.value;
+    if (!v) { fields.hidden = true; fields.innerHTML = ''; return; }
+    const rule = v === 'new' ? null : state.rules.find((r) => String(r.id) === v);
+    fields.hidden = false;
+    fields.innerHTML = ruleFormHtml(rule, rule ? rule.target_model : modelId);
+  };
+  sel.addEventListener('change', renderFields);
+
+  $('#wz-go').addEventListener('click', async () => {
+    const btn = $('#wz-go');
+    btn.disabled = true; btn.textContent = 'Подключаю…';
+    try {
+      let rule = null;
+      let ruleId = null;
+      const v = sel.value;
+      if (v) {
+        const target = v === 'new'
+          ? modelId
+          : ((state.rules.find((r) => String(r.id) === v) || {}).target_model || modelId);
+        const payload = readRuleForm(fields, target, $('#wz-restart').checked);
+        if (!payload.name) throw new Error('Укажите название правила');
+        const res = v === 'new'
+          ? await apiJson('/api/rules', 'POST', payload)
+          : await apiJson('/api/rules/' + v, 'PATCH', payload);
+        if (!res.ok) throw new Error(res.error || 'Не удалось сохранить правило');
+        rule = res.rule; ruleId = rule.id;
+      }
+      const targetModel = rule ? rule.target_model : modelId;
+      const res = await apiJson('/api/connect', 'POST', {
+        model: targetModel, profile: agentId,
+        restart: $('#wz-restart').checked, rule_id: ruleId,
+      });
+      if (!res.ok) throw new Error(res.error || 'Не удалось подключить');
+      closeModal();
+      toast(`${agent.label || agentId}: ${targetModel} подключена` +
+        (rule ? ` с правилом «${rule.name}»` : ''), 'ok');
+      await loadAgents(); await loadRules(); render();
+    } catch (e) {
+      toast(e.message, 'err');
+      btn.disabled = false; btn.textContent = 'Подключить';
+    }
+  });
+}
+
+/* Раздел «Правила» — карточки */
+function ruleCard(r) {
+  const binds = state.bindings.filter((b) => Number(b.rule_id) === Number(r.id));
+  const agents = binds.length
+    ? binds.map((b) => `<span class="tag">${esc(b.profile_id)}` +
+        (b.state === 'pending' ? ' · ждёт' : b.state === 'switched' ? ' · переключён'
+          : b.state === 'paused' ? ' · пауза' : '') + '</span>').join('')
+    : '<span class="muted">не подключено</span>';
+  return `<div class="card" data-rule="${r.id}">
+    <div class="card-head"><b>${esc(r.name)}</b>
+      <span class="tag ${r.enabled ? 'free' : 'off'}">${r.enabled ? 'активно' : 'выключено'}</span></div>
+    <div class="card-line"><b>${esc(r.target_model)}</b> → ${esc(r.switch_model || '—')}</div>
+    <div class="card-line muted">вход ≤ ${r.max_in === null ? '—' : r.max_in} · выход ≤ ${r.max_out === null ? '—' : r.max_out} · ${MODE_LABELS[r.mode] || r.mode} · каждые ${r.interval_min} мин</div>
+    <div class="card-line">${agents}</div>
+    <div class="card-actions">
+      <button class="mini" data-rule-edit="${r.id}">Изменить</button>
+      <button class="mini bad" data-rule-del="${r.id}">Удалить</button>
+    </div>
+  </div>`;
+}
+
+async function openRules() {
+  await loadRules();
+  const cards = state.rules.length
+    ? state.rules.map(ruleCard).join('')
+    : '<div class="empty">Правил пока нет. Создайте правило в мастере подключения.</div>';
+  showModal(`
+    <div class="modal-head"><h2>Правила автопереключения</h2><button class="icon" data-close>×</button></div>
+    <div class="modal-body"><div class="cards">${cards}</div></div>
+    <div class="modal-foot"><button class="btn" data-close>Закрыть</button></div>`, 'wide');
+}
+
+async function openRuleEdit(ruleId) {
+  await loadRules();
+  const rule = state.rules.find((r) => Number(r.id) === Number(ruleId));
+  if (!rule) return;
+  showModal(`
+    <div class="modal-head"><h2>Правило «${esc(rule.name)}»</h2><button class="icon" data-close>×</button></div>
+    <div class="modal-body">
+      ${ruleFormHtml(rule, rule.target_model)}
+      <div class="hint">Изменения вступят в силу на следующей проверке — через ${rule.interval_min} мин.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Отмена</button>
+      <button class="btn primary" id="re-save">Сохранить</button>
+    </div>`, 'wide');
+
+  $('#re-save').addEventListener('click', async () => {
+    const payload = readRuleForm($('#modal-root'), rule.target_model, rule.auto_restart);
+    const res = await apiJson('/api/rules/' + rule.id, 'PATCH', payload);
+    if (!res.ok) { toast(res.error || 'Не удалось сохранить', 'err'); return; }
+    closeModal();
+    toast('Правило сохранено; применится на следующей проверке', 'ok');
+    await loadRules();
+  });
+}
+
+/* Подтверждение ожидающего переключения */
+function openConfirm(ruleId, profileId) {
+  const rule = state.rules.find((r) => Number(r.id) === Number(ruleId));
+  const name = rule ? rule.name : ('правило ' + ruleId);
+  const target = rule ? (rule.switch_model || rule.reserve_model || '—') : '—';
+  const isNotifyOnly = rule && rule.mode === 'notify';
+  showModal(`
+    <div class="modal-head"><h2>${esc(name)}</h2><button class="icon" data-close>×</button></div>
+    <div class="modal-body">
+      <p>Цена целевой модели вышла за порог. Агент: <b>${esc(profileId)}</b>.</p>
+      ${isNotifyOnly
+        ? '<p class="muted">Режим «только уведомление» — автоматического переключения не будет.</p>'
+        : `<p>Переключить на <b>${esc(target)}</b>?</p>`}
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="cf-no">${isNotifyOnly ? 'Оставить как есть' : 'Отмена'}</button>
+      ${isNotifyOnly ? '' : '<button class="btn primary" id="cf-go">Переключить</button>'}
+    </div>`);
+
+  const send = async (action) => {
+    const res = await apiJson(`/api/rules/${ruleId}/confirm`, 'POST', { profile: profileId });
+    if (!res.ok) { toast(res.error || 'Не удалось выполнить', 'err'); return; }
+    closeModal();
+    toast(action === 'noop' ? 'Оставлено как есть' : `Переключено на ${res.to || target}`, 'ok');
+    await loadAgents(); await loadRules(); render();
+  };
+  const no = $('#cf-no');
+  if (no) no.addEventListener('click', () => {
+    if (isNotifyOnly) send('noop'); else closeModal();
+  });
+  const go = $('#cf-go');
+  if (go) go.addEventListener('click', () => send('switch'));
+}
+
+/* Журнал */
+async function openJournal() {
+  const d = await apiJson('/api/journal?limit=200');
+  const items = d.items || [];
+  const rows = items.map((e) => `<tr>
+    <td class="muted nowrap">${new Date(e.ts * 1000).toLocaleString('ru-RU')}</td>
+    <td>${esc(e.rule_name || '—')}</td>
+    <td>${esc(e.profile_id || '—')}</td>
+    <td>${esc(EVENT_LABELS[e.event] || e.event)}</td>
+    <td class="muted">${esc(e.from_model || '—')}${e.to_model ? ' → ' + esc(e.to_model) : ''}</td>
+    <td class="muted">${esc(e.message || '')}</td>
+  </tr>`).join('');
+  showModal(`
+    <div class="modal-head"><h2>Журнал действий</h2><button class="icon" data-close>×</button></div>
+    <div class="modal-body">
+      ${items.length ? `<table class="journal"><thead><tr>
+        <th>Время</th><th>Правило</th><th>Агент</th><th>Событие</th><th>Модели</th><th>Сообщение</th>
+      </tr></thead><tbody>${rows}</tbody></table>`
+        : '<div class="empty">Записей пока нет</div>'}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Закрыть</button></div>`, 'wide');
+}
+
+/* Уведомления в интерфейсе: звук + плашка */
+let _audio = null;
+function beep() {
+  try {
+    _audio = _audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (_audio.state === 'suspended') _audio.resume();
+    const t0 = _audio.currentTime;
+    [880, 1180].forEach((freq, i) => {
+      const osc = _audio.createOscillator();
+      const gain = _audio.createGain();
+      osc.type = 'sine'; osc.frequency.value = freq;
+      const at = t0 + i * 0.18;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.25, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.16);
+      osc.connect(gain); gain.connect(_audio.destination);
+      osc.start(at); osc.stop(at + 0.18);
+    });
+  } catch (e) { /* звук недоступен — молча */ }
+}
+// Браузер разрешает звук только после взаимодействия пользователя.
+document.addEventListener('click', () => {
+  try {
+    _audio = _audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (_audio.state === 'suspended') _audio.resume();
+  } catch (e) { /* нет WebAudio */ }
+}, { once: true });
+
+function showAlert(ev) {
+  const box = $('#alerts');
+  if (!box) return;
+  const kind = ev.kind === 'error' ? 'err' : ev.kind === 'confirm' ? 'warn' : 'ok';
+  const el = document.createElement('div');
+  el.className = 'alert ' + kind;
+  el.innerHTML = `<div class="alert-title">${esc(ev.title)}</div>
+    <div class="alert-body">${esc(ev.body || '')}</div>
+    <div class="alert-actions">
+      ${ev.kind === 'confirm' && ev.rule_id
+        ? `<button class="mini" data-confirm="${ev.rule_id}" data-profile="${esc(ev.profile_id || '')}">Открыть</button>`
+        : ''}
+      <button class="mini" data-dismiss>Закрыть</button>
+    </div>`;
+  box.appendChild(el);
+  el.querySelector('[data-dismiss]').addEventListener('click', () => el.remove());
+  const open = el.querySelector('[data-confirm]');
+  if (open) open.addEventListener('click', async () => {
+    await loadRules();
+    openConfirm(Number(open.dataset.confirm), open.dataset.profile);
+    el.remove();
+  });
+  setTimeout(() => el.remove(), 25000);
+}
+
+let lastEventId = Number(localStorage.getItem('hum-last-event') || '0');
+async function pollEvents() {
+  try {
+    const d = await apiJson('/api/events?since=' + lastEventId);
+    const items = d.items || [];
+    for (const ev of items) {
+      lastEventId = Math.max(lastEventId, Number(ev.id));
+      showAlert(ev);
+      beep();
+    }
+    if (items.length) localStorage.setItem('hum-last-event', String(lastEventId));
+  } catch (e) { /* сеть недоступна — следующий тик */ }
+}
+
+/* Делегирование кликов по карточкам правил */
+document.addEventListener('click', async (ev) => {
+  const edit = ev.target.closest('[data-rule-edit]');
+  if (edit) { ev.stopPropagation(); openRuleEdit(Number(edit.dataset.ruleEdit)); return; }
+  const del = ev.target.closest('[data-rule-del]');
+  if (del) {
+    ev.stopPropagation();
+    const id = Number(del.dataset.ruleDel);
+    const rule = state.rules.find((r) => Number(r.id) === id);
+    if (!confirm(`Удалить правило «${rule ? rule.name : id}»? Привязки к агентам тоже удалятся.`)) return;
+    const res = await apiJson('/api/rules/' + id, 'DELETE');
+    if (!res.ok) { toast('Не удалось удалить', 'err'); return; }
+    toast('Правило удалено', 'ok');
+    await loadRules();
+    openRules();
+    return;
+  }
+  const card = ev.target.closest('[data-rule]');
+  if (card && !ev.target.closest('button')) openRuleEdit(Number(card.dataset.rule));
+});
+
+$('#btn-rules').addEventListener('click', openRules);
+$('#btn-journal').addEventListener('click', openJournal);
+
 /* ── старт ─────────────────────────────────────────────────────────── */
 (async function start() {
   await loadAgents();
+  await loadRules();
   await loadCatalog(false);
+  pollEvents();
+  setInterval(pollEvents, 3000);
 })();
