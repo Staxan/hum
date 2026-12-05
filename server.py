@@ -58,18 +58,18 @@ def api_key() -> str:
     key = os.environ.get("UNOROUTER_API_KEY", "").strip()
     if key:
         return key
-    for profile in connector.list_profiles():
-        cfg = Path(profile["config_path"])
-        try:
-            import yaml
-            data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
-            model_cfg = data.get("model") or {}
-            if isinstance(model_cfg, dict):
-                value = str(model_cfg.get("api_key") or "").strip()
-                if value and not value.startswith("«"):
-                    return value
-        except Exception:
-            continue
+    try:
+        from hermes_cli.config import read_user_config_raw
+        from hermes_constants import get_hermes_home
+
+        model = read_user_config_raw(Path(get_hermes_home()) / "config.yaml").get("model")
+        if isinstance(model, dict) and str(model.get("base_url", "")).rstrip("/") == catalog.API_BASE:
+            value = str(model.get("api_key") or "").strip()
+            if value and not value.startswith(("«", "${")):
+                return value
+    except Exception:
+        # Каталог публичный: ошибка чтения ключа не должна блокировать загрузку.
+        return ""
     return ""
 
 
@@ -79,22 +79,22 @@ def get_catalog(force: bool = False) -> Dict[str, Any]:
         now = time.time()
         if not force and _CATALOG_CACHE["data"] and now - _CATALOG_CACHE["at"] < _CATALOG_TTL:
             return _CATALOG_CACHE["data"]
-        ok, data = catalog.merge_catalog(api_key())
-        if not ok:
+        ok, data = catalog.merge_catalog("")
+        if not ok or not data.get("models"):
             # Отдаём прошлый каталог, если он есть: интерфейс не должен пустеть.
             if _CATALOG_CACHE["data"]:
                 stale = dict(_CATALOG_CACHE["data"])
                 stale["stale"] = True
                 return stale
             return {"models": [], "sources": {"page_metadata": False, "api_models": False,
-                                              "errors": [str(data)]}}
-        # Пустой ответ (UnoRouter ответил 403 или сменил разметку) не должен затирать
-        # уже загруженный каталог: иначе таблица внезапно пустеет на ровном месте.
-        if not (data.get("models") or []) and _CATALOG_CACHE["data"]:
-            stale = dict(_CATALOG_CACHE["data"])
-            stale["stale"] = True
-            stale["sources"] = data.get("sources") or stale.get("sources") or {}
-            return stale
+                                              "errors": data.get("sources", {}).get("errors", []) if ok else [str(data)]}}
+        # Страница UnoRouter недоступна — сохраняем прошлые цены: строка каталога
+        # с ценой полезнее, чем строка без цены.
+        previous = _CATALOG_CACHE["data"]
+        if previous and not data["sources"]["page_metadata"]:
+            old = {row["id"]: row for row in previous["models"]}
+            data["models"] = [old.get(row["id"], row) for row in data["models"]]
+            data["stale"] = bool(previous["sources"]["page_metadata"] or previous.get("stale"))
         _CATALOG_CACHE["at"] = now
         _CATALOG_CACHE["data"] = data
         return data

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Tuple
@@ -41,11 +42,18 @@ def _get(url: str, headers: Dict[str, str] | None = None) -> Tuple[bool, Any]:
     return True, raw.decode("utf-8", errors="replace")
 
 
-def fetch_models(api_key: str) -> Tuple[bool, Any]:
-    """Список id всех моделей из UnoRouter API."""
-    if not api_key:
-        return False, "Не задан UNOROUTER_API_KEY"
-    ok, body = _get(f"{API_BASE}/models", {"Authorization": f"Bearer {api_key}", "User-Agent": _UA})
+def fetch_models(api_key: str = "") -> Tuple[bool, Any]:
+    """Список моделей из публичного UnoRouter API.
+
+    Эндпоинт ``/v1/models`` доступен без ключа. Ключ используется, если он
+    настроен, но отсутствие ключа не должно делать каталог пустым.
+    """
+    headers = {"User-Agent": _UA}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    ok, body = _get(f"{API_BASE}/models", headers)
+    if not ok and api_key:
+        ok, body = _get(f"{API_BASE}/models", {"User-Agent": _UA})
     if not ok:
         return False, body
     try:
@@ -55,14 +63,14 @@ def fetch_models(api_key: str) -> Tuple[bool, Any]:
     rows = data.get("data", []) if isinstance(data, dict) else []
     out = []
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not row.get("id"):
             continue
         out.append({
             "id": str(row.get("id", "")),
             "vendor": str(row.get("owned_by", "") or ""),
             "endpoints": row.get("supported_endpoint_types") or [],
         })
-    return True, out
+    return (True, out) if out else (False, "API не вернул моделей")
 
 
 def _decode_next_payloads(page_html: str) -> str:
@@ -152,9 +160,16 @@ def _flatten_model(raw: dict) -> dict:
 
 def fetch_page_metadata() -> Tuple[bool, Any]:
     """Цены/контекст/успешность из встроенного JSON страницы UnoRouter."""
-    ok, body = _get(PAGE_URL)
-    if not ok:
-        return False, body
+    try:
+        result = subprocess.run(
+            ["curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+             "--max-time", "12", PAGE_URL], capture_output=True, timeout=15, check=True,
+        )
+        body = result.stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        ok, body = _get(PAGE_URL)
+        if not ok:
+            return False, body
     text = _decode_next_payloads(body)
     if not text:
         # Запасной путь: если разметка поменяется и поток не распарсится,
@@ -171,7 +186,7 @@ def fetch_page_metadata() -> Tuple[bool, Any]:
     for raw in raw_models:
         if isinstance(raw, dict) and raw.get("model_name"):
             out.append(_flatten_model(raw))
-    return True, out
+    return (True, out) if out else (False, "Страница не вернула моделей")
 
 
 def merge_catalog(api_key: str) -> Tuple[bool, Any]:
@@ -181,12 +196,7 @@ def merge_catalog(api_key: str) -> Tuple[bool, Any]:
     список из API дополняет его (модели без страницы остаются с пустыми ценой).
     """
     meta_ok, meta = fetch_page_metadata()
-    api_rows: List[dict] = []
-    api_ok = False
-    if api_key:
-        api_ok, api_rows = fetch_models(api_key)  # type: ignore[assignment]
-    else:
-        api_rows = []
+    api_ok, api_rows = fetch_models(api_key)
 
     by_id: Dict[str, dict] = {}
     if meta_ok:

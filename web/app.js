@@ -67,6 +67,7 @@ async function loadCatalog(refresh) {
     const src = data.sources || {};
     const bits = [`${state.models.length} моделей`];
     if (src.page_metadata) bits.push('цены UnoRouter');
+    else if (!data.stale) bits.push('цены сейчас недоступны');
     if (src.api_models) bits.push('список API');
     if (data.stale) bits.push('⚠ показаны прошлые данные');
     sub.textContent = bits.join(' · ');
@@ -139,9 +140,9 @@ function visible() {
 /* ── отрисовка ─────────────────────────────────────────────────────── */
 function row(m) {
   const isFav = state.favs.has(m.id);
-  const dIn = (m.original_input_price && m.original_input_price > m.input_price)
+  const dIn = (m.input_price != null && m.original_input_price && m.original_input_price > m.input_price)
     ? `<span class="discount">скидка ${Math.round((1 - m.input_price / m.original_input_price) * 100)}%</span>` : '';
-  const dOut = (m.original_output_price && m.original_output_price > m.output_price)
+  const dOut = (m.output_price != null && m.original_output_price && m.original_output_price > m.output_price)
     ? `<span class="discount">скидка ${Math.round((1 - m.output_price / m.original_output_price) * 100)}%</span>` : '';
   const tags = (m.is_free ? '<span class="tag free">free</span>' : '') +
     (m.supports_tools ? '<span class="tag">tools</span>' : '') +

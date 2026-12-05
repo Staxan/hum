@@ -2,7 +2,7 @@
 
 Что делает «Подключить»:
   1. Находит профиль агента (каталог ``~/.hermes/profiles/<name>`` + дефолтный ``~/.hermes``).
-  2. Пишет ``model.default`` в его ``config.yaml`` через ``atomic_yaml_write`` — с бэкапом
+  2. Пишет ``model.default`` в его ``config.yaml`` через ``atomic_config_write`` — с бэкапом
      файла и без риска оставить обрезанный YAML.
   3. Сбрасывает ``model_override`` в ``sessions.json``: сессионный override имеет приоритет
      над конфигом, поэтому старый ручной ``/model`` иначе победил бы свежее значение.
@@ -35,7 +35,14 @@ DEFAULT_AGENT_LABELS = {
 
 def hermes_home() -> Path:
     """Корень Hermes текущего процесса."""
-    return Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+    # Resolve every agent relative to the shared Hermes root, not the
+    # profile-local HERMES_HOME used by the Gateway that loaded this plugin.
+    # This central hum instance must be able to manage sibling profiles.
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+    if home.parent.name == "profiles":
+        home = home.parent.parent
+    return home
 
 
 def profiles_root() -> Path:
@@ -80,11 +87,12 @@ def list_profiles() -> List[dict]:
 def read_current_model(config_path: Path) -> Tuple[str, str]:
     """Текущие (model.default, provider) из config.yaml. Безопасный разбор: при битом YAML — пусто."""
     try:
-        import yaml
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        from ruamel.yaml import YAML
+
+        data = YAML(typ="safe").load(config_path.read_text(encoding="utf-8")) or {}
     except Exception:
         return "", ""
-    model_cfg = data.get("model")
+    model_cfg = data.get("model") if isinstance(data, dict) else None
     if isinstance(model_cfg, dict):
         return str(model_cfg.get("default") or ""), str(model_cfg.get("provider") or "")
     if isinstance(model_cfg, str):
@@ -109,52 +117,29 @@ def apply_model(profile_id: str, model_id: str) -> Tuple[bool, Dict[str, Any]]:
     profile = profiles.get(profile_id)
     if not profile:
         return False, {"error": f"Профиль «{profile_id}» не найден"}
-    if not model_id or ":" not in model_id and "/" not in model_id:
+    # UnoRouter accepts plain model ids as well as vendor-prefixed ids and
+    # tagged/free-tier ids. Do not require ':' or '/': models such as
+    # ``gpt-6.1-sol`` and ``gpt-6-luna`` are valid identifiers.
+    if not model_id or any(ch.isspace() for ch in model_id) or len(model_id) > 200:
         return False, {"error": "Некорректное имя модели"}
 
     config_path = Path(profile["config_path"])
 
-    # Родной писатель Hermes: атомарная запись + бэкап, не ломает YAML при обрыве.
-    # Импорт внутри функции: вне окружения Hermes этих модулей просто нет.
-    atomic_yaml_write = None
-    cfg = None
     try:
-        from hermes_cli.config import atomic_yaml_write as _write, load_config as _load
-        atomic_yaml_write = _write
-        cfg = _load()
-    except Exception:
-        cfg = None
+        from hermes_cli.config import atomic_config_write, require_readable_config_before_write
 
-    backup = _backup_config(config_path)
-
-    try:
-        if cfg is not None and atomic_yaml_write is not None:
-            model_cfg = cfg.get("model")
-            if not isinstance(model_cfg, dict):
-                model_cfg = {}
-                cfg["model"] = model_cfg
-            model_cfg["default"] = model_id
-            atomic_yaml_write(config_path, cfg)
-        else:
-            # Запасной путь без внутренних API (если плагин запущен вне Hermes).
-            import yaml
-            try:
-                data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-            except Exception:
-                data = {}
-            if not isinstance(data.get("model"), dict):
-                data["model"] = {}
-            data["model"]["default"] = model_id
-            config_path.write_text(
-                yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        cfg = require_readable_config_before_write(config_path)
+        model_cfg = cfg.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+            cfg["model"] = model_cfg
+        model_cfg["default"] = model_id
+        backup = _backup_config(config_path)
+        if backup is None:
+            return False, {"error": "Не удалось сохранить резервную копию config.yaml"}
+        atomic_config_write(config_path, cfg)
     except Exception as exc:
-        # Откат: вернуть исходный файл, если запись не удалась.
-        if backup and backup.exists():
-            try:
-                shutil.copy2(backup, config_path)
-            except Exception:
-                pass
-        return False, {"error": f"Не удалось записать config.yaml: {exc}"}
+        return False, {"error": f"Не удалось обновить config.yaml ({type(exc).__name__})"}
 
     written, _ = read_current_model(config_path)
     if written != model_id:
@@ -205,9 +190,16 @@ def restart_profile(profile_id: str, wait_s: int = 90) -> Tuple[bool, str]:
     сам и становится gateway. Ждать его завершения нельзя: он не завершится, пока
     работает. Поэтому запускаем его отдельной сессией и ждём готовности по процессу.
     """
-    cmd = ["hermes", "gateway", "restart"]
-    if profile_id != "default":
-        cmd += ["--profile", profile_id]
+    home = hermes_home() if profile_id == "default" else profiles_root() / profile_id
+    try:
+        from gateway.status import multiplexer_liveness_for_profile
+
+        if multiplexer_liveness_for_profile(home):
+            return False, "Модель записана. Для применения перезапусти общий gateway Hermes вручную."
+    except (ImportError, OSError):
+        return False, "Не удалось проверить тип gateway. Перезапусти его вручную."
+
+    cmd = ["hermes", "-p", profile_id, "gateway", "restart"]
 
     logs_dir = Path(hermes_home()) / "logs"
     try:
@@ -238,27 +230,14 @@ def restart_profile(profile_id: str, wait_s: int = 90) -> Tuple[bool, str]:
 
 
 def gateway_running(profile_id: str) -> Optional[bool]:
-    """Запущен ли gateway профиля. None — определить не удалось.
-
-    Важно: pgrep по строке ``--profile <id>`` находит и нашу собственную команду,
-    поэтому процессы с текущим pid и его родителем отбрасываются — иначе профиль
-    всегда считался бы запущенным.
-    """
+    """Проверить отдельный или общий gateway по штатному статусу Hermes."""
+    home = hermes_home()
+    if profile_id != "default":
+        home = profiles_root() / profile_id
     try:
-        out = subprocess.run(["pgrep", "-af", "hermes"], capture_output=True,
-                             text=True, timeout=10).stdout
-    except Exception:
+        from gateway.status import get_running_pid, multiplexer_liveness_for_profile
+
+        return bool(get_running_pid(home / "gateway.pid", cleanup_stale=False)
+                    or multiplexer_liveness_for_profile(home))
+    except (ImportError, OSError):
         return None
-    me = {os.getpid(), os.getppid()}
-    needle = f"--profile {profile_id}" if profile_id != "default" else "hermes gateway"
-    for line in out.splitlines():
-        pid_str, _, cmd = line.partition(" ")
-        if not cmd.startswith("hermes") and "hermes" not in cmd.split(" ")[0]:
-            continue
-        if "gateway" not in cmd:
-            continue
-        if not pid_str.isdigit() or int(pid_str) in me:
-            continue
-        if needle in cmd:
-            return True
-    return False
