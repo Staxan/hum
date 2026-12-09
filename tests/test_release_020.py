@@ -242,7 +242,7 @@ class AsyncRestartTest(unittest.TestCase):
     def test_restart_helper_forces_interrupt_confirmation(self):
         helper = Path(__file__).resolve().parents[1] / "restart_helper.py"
         text = helper.read_text(encoding="utf-8")
-        self.assertIn('"restart", "--yes"', text)
+        self.assertIn('"restart", "--yes", "--detach"', text)
 
     def test_http_api_exposes_restart_operation(self):
         server = importlib.import_module("server")

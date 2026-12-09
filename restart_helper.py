@@ -83,7 +83,7 @@ def main(argv: list[str]) -> int:
     import subprocess
     try:
         subprocess.Popen(
-            ["hermes", "gateway", "restart", "--yes"],
+            ["hermes", "gateway", "restart", "--yes", "--detach"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, start_new_session=True,
         )
