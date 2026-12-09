@@ -26,15 +26,22 @@ def _ensure_server():
         # Порт занят — это нормально: сервис уже поднят другим экземпляром.
         print(f"[hum] веб-сервис не поднят: {exc}")
         return None
+    if _SERVER is None:
+        print("[hum] веб-сервис уже обслуживает другой экземпляр; повторный запуск пропущен")
+        return None
     from .server import PORT
     print(f"[hum] веб-интерфейс: http://127.0.0.1:{PORT}/")
     return _SERVER
 
 
 def register(ctx: Any) -> None:
-    """Точка входа плагина: сервер + инструменты агента."""
+    """Точка входа плагина: сервер, инструменты и профильный hook."""
     _ensure_server()
     _register_tools(ctx)
+    register_hook = getattr(ctx, "register_hook", None)
+    if callable(register_hook):
+        from .watcher import pre_llm_call
+        register_hook("pre_llm_call", pre_llm_call)
 
 
 def _register_tools(ctx: Any) -> None:
@@ -69,9 +76,14 @@ def _register_tools(ctx: Any) -> None:
         if not ok:
             return json.dumps({"ok": False, **result}, ensure_ascii=False)
         if restart:
-            r_ok, msg = restart_profile(profile)
-            result["restarted"] = r_ok
-            result["restart_message"] = msg
+            restart_result = restart_profile(profile, asynchronous=True)
+            if isinstance(restart_result, dict):
+                result["restarted"] = bool(restart_result.get("ok"))
+                result["restart_message"] = restart_result.get("error") or restart_result.get("message") or ""
+                result["restart_operation"] = restart_result
+            else:
+                result["restarted"] = bool(restart_result[0])
+                result["restart_message"] = restart_result[1]
         result["ok"] = True
         return json.dumps(result, ensure_ascii=False)
 

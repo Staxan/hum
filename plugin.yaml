@@ -1,6 +1,6 @@
 name: hum
 version: 0.2.0
-description: "Веб-интерфейс каталога моделей UnoRouter: подключение модели к любому агенту Hermes и правила автопереключения по цене (пороги входа и выхода, страховочная модель, уведомления, журнал)."
+description: "Веб-интерфейс каталога моделей UnoRouter: подключение модели к профилю Hermes и два режима правил по цене — переключение на другую модель или уведомление с профильной паузой."
 author: "Staxan"
 kind: backend
 platforms:
@@ -13,3 +13,5 @@ provides_tools:
   - hum_models
   - hum_connect
   - hum_status
+provides_hooks:
+  - pre_llm_call

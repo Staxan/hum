@@ -19,7 +19,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -183,50 +185,108 @@ def clear_session_override(profile_home: str) -> bool:
     return changed
 
 
-def restart_profile(profile_id: str, wait_s: int = 90) -> Tuple[bool, str]:
-    """Перезапустить gateway профиля. Профиль без запущенного gateway — сообщение, не ошибка.
+def _operations_dir() -> Path:
+    """Каталог состояний фоновых операций в общем хранилище hum."""
+    path = hermes_home() / "hum" / "operations"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
-    Важно: ``hermes gateway restart`` — процесс, который после рестарта ОСТАЁТСЯ ЖИТЬ
-    сам и становится gateway. Ждать его завершения нельзя: он не завершится, пока
-    работает. Поэтому запускаем его отдельной сессией и ждём готовности по процессу.
+
+def _write_operation(operation_id: str, payload: Dict[str, Any]) -> None:
+    path = _operations_dir() / f"{operation_id}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def get_restart_operation(operation_id: str) -> Optional[Dict[str, Any]]:
+    """Прочитать состояние фонового restart; отсутствующая операция — None."""
+    path = _operations_dir() / f"{str(operation_id)}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _restart_helper_script() -> Path:
+    """Маленький helper запускается отдельным процессом и переживает gateway."""
+    return Path(__file__).resolve().parent / "restart_helper.py"
+
+
+def restart_profile(profile_id: str, wait_s: int = 90, asynchronous: bool = False) -> Any:
+    """Перезапустить gateway профиля.
+
+    Для общего multiplex Gateway HTTP-вызов обязан завершиться до рестарта.
+    Поэтому запускается отдельный helper, а клиенту сразу возвращается operation id.
+    Helper проверяет исходный PID, дожидается нового PID и готовности health.
     """
     home = hermes_home() if profile_id == "default" else profiles_root() / profile_id
+    multiplex_pid: Optional[int] = None
     try:
         from gateway.status import multiplexer_liveness_for_profile
-
-        if multiplexer_liveness_for_profile(home):
-            return False, "Модель записана. Для применения перезапусти общий gateway Hermes вручную."
+        mux = multiplexer_liveness_for_profile(home)
+        if mux:
+            multiplex_pid = int(mux[0])
     except (ImportError, OSError):
-        return False, "Не удалось проверить тип gateway. Перезапусти его вручную."
+        pass
 
+    if multiplex_pid is not None and asynchronous:
+        operation_id = uuid.uuid4().hex
+        state = {
+            "operation_id": operation_id, "state": "started", "profile": profile_id,
+            "old_pid": multiplex_pid, "new_pid": None, "created_at": time.time(),
+        }
+        _write_operation(operation_id, state)
+        cmd = [
+            sys.executable, str(_restart_helper_script()), operation_id, str(profile_id),
+            str(multiplex_pid), str(wait_s),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+        except Exception as exc:
+            state.update(state="failed", error=f"Не удалось запустить helper: {exc}")
+            _write_operation(operation_id, state)
+            return {"ok": False, "error": state["error"], "operation_id": operation_id}
+        state.update(helper_pid=int(getattr(proc, "pid", 0) or 0))
+        _write_operation(operation_id, state)
+        return {"ok": True, "operation_id": operation_id, "state": "started",
+                "old_pid": multiplex_pid, "new_pid": None}
+
+    # Отдельный профиль: прежнее поведение, ожидание живого gateway.
+    if multiplex_pid is not None:
+        return {"ok": False, "error": "Общий multiplex Gateway перезапускается асинхронно",
+                "operation_id": None}
     cmd = ["hermes", "-p", profile_id, "gateway", "restart"]
-
     logs_dir = Path(hermes_home()) / "logs"
     try:
         logs_dir.mkdir(parents=True, exist_ok=True)
         log = open(logs_dir / "hum-restart.log", "a", encoding="utf-8")
     except Exception:
         log = subprocess.DEVNULL  # type: ignore[assignment]
-
     try:
         proc = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True,  # отделяемся от процесса-группы веб-сервиса
+            start_new_session=True,
         )
     except FileNotFoundError:
-        return False, "Команда hermes не найдена в PATH"
+        return {"ok": False, "error": "Команда hermes не найдена в PATH"}
     except Exception as exc:
-        return False, f"Не удалось запустить рестарт: {exc}"
-
-    # Ждём не завершения процесса (он не завершится), а появления gateway.
+        return {"ok": False, "error": f"Не удалось запустить рестарт: {exc}"}
+    finally:
+        try:
+            if hasattr(log, "close"):
+                log.close()
+        except Exception:
+            pass
     deadline = time.time() + wait_s
     while time.time() < deadline:
         time.sleep(2)
         if proc.poll() is not None:
-            return False, f"Рестарт завершился с кодом {proc.returncode}, см. logs/hum-restart.log"
+            return {"ok": False, "error": f"Рестарт завершился с кодом {proc.returncode}"}
         if gateway_running(profile_id):
-            return True, "gateway запущен"
-    return False, f"Gateway не поднялся за {wait_s} с, см. logs/hum-restart.log"
+            return {"ok": True, "message": "gateway запущен"}
+    return {"ok": False, "error": f"Gateway не поднялся за {wait_s} с"}
 
 
 def gateway_running(profile_id: str) -> Optional[bool]:

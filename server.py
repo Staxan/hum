@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import threading
@@ -38,6 +39,9 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 _CATALOG_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
 _CATALOG_TTL = 300.0
 _CATALOG_LOCK = threading.Lock()
+# Межпроцессная блокировка HTTP-сервера. Дескриптор хранится глобально,
+# иначе lock снялся бы после выхода из start().
+_SERVER_LOCK_HANDLE = None
 
 # MIME по расширению. Раньше всё, кроме .html, отдавалось как application/octet-stream,
 # и браузер отказывался применять style.css — страница выходила совсем без стилей.
@@ -100,8 +104,24 @@ def get_catalog(force: bool = False) -> Dict[str, Any]:
         return data
 
 
+def invoke_get(path: str) -> tuple[int, Dict[str, Any]]:
+    """Выполнить GET-маршрут без сокета — удобно для точечных тестов API."""
+    parsed = urlparse(path)
+    route = parsed.path
+    query = parse_qs(parsed.query)
+    if route == "/api/operations/restart":
+        operation_id = (query.get("id", [""])[0] or "").strip()
+        if not operation_id:
+            return 400, {"ok": False, "error": "Не указан id операции"}
+        operation = connector.get_restart_operation(operation_id)
+        if not operation:
+            return 404, {"ok": False, "error": "Операция не найдена"}
+        return 200, {"ok": True, "operation": operation}
+    return 404, {"ok": False, "error": "Маршрут не найден"}
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hum/0.2"
+    server_version = "hum/0.2.0"
 
     def log_message(self, format: str, *args: Any) -> None:  # тише в логах gateway
         pass
@@ -165,6 +185,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"agents": agents})
         if route == "/api/health":
             return self._send_json({"ok": True, "port": PORT, "has_key": bool(api_key())})
+        if route == "/api/operations/restart":
+            operation_id = (query.get("id", [""])[0] or "").strip()
+            if not operation_id:
+                return self._send_json({"ok": False, "error": "Не указан id операции"}, 400)
+            operation = connector.get_restart_operation(operation_id)
+            if not operation:
+                return self._send_json({"ok": False, "error": "Операция не найдена"}, 404)
+            return self._send_json({"ok": True, "operation": operation})
 
         # ── правила автопереключения ──────────────────────────────────
         if route == "/api/rules":
@@ -209,9 +237,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, **result}, 400)
             restart_msg = ""
             if restart:
-                r_ok, restart_msg = connector.restart_profile(profile_id)
-                result["restarted"] = r_ok
-                result["restart_message"] = restart_msg
+                restart_result = connector.restart_profile(profile_id, asynchronous=True)
+                if isinstance(restart_result, dict):
+                    result["restarted"] = bool(restart_result.get("ok"))
+                    result["restart_message"] = restart_result.get("error") or restart_result.get("message") or ""
+                    result["restart_operation"] = restart_result
+                else:
+                    result["restarted"] = bool(restart_result[0])
+                    result["restart_message"] = restart_result[1]
             # Мастер передаёт правило: подключаем его к этому агенту. Само правило
             # универсальное и может быть применено к любому числу профилей.
             rule_id = body.get("rule_id")
@@ -252,7 +285,8 @@ class Handler(BaseHTTPRequestHandler):
                 removed = rules.unbind(int(parts[2]), str(body.get("profile") or ""))
                 return self._send_json({"ok": removed})
             if len(parts) == 4 and parts[3] == "confirm":
-                result = watcher.confirm_pending(int(parts[2]), str(body.get("profile") or ""))
+                result = watcher.confirm_pending(int(parts[2]), str(body.get("profile") or ""),
+                                                str(body.get("action") or "switch"))
                 return self._send_json(result, 200 if result.get("ok") else 400)
 
         if route == "/api/events/read":
@@ -296,12 +330,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
-def start(port: Optional[int] = None) -> ThreadingHTTPServer:
-    """Поднять сервер в фоне. Возвращает объект — для остановки и проверки порта."""
-    global PORT
+def start(port: Optional[int] = None) -> Optional[ThreadingHTTPServer]:
+    """Поднять сервер в фоне. Возвращает объект или None, если он уже работает."""
+    global PORT, _SERVER_LOCK_HANDLE
     if port:
         PORT = port
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    lock_path = rules.hum_home() / "server.lock"
+    try:
+        handle = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _SERVER_LOCK_HANDLE = handle
+    except OSError:
+        return None
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError:
+        # Гонка между процессом, уже получившим lock, и этим: чужой сервер
+        # обслуживает тот же общий порт — это штатный singleton.
+        try:
+            if _SERVER_LOCK_HANDLE is not None:
+                fcntl.flock(_SERVER_LOCK_HANDLE.fileno(), fcntl.LOCK_UN)
+                _SERVER_LOCK_HANDLE.close()
+                _SERVER_LOCK_HANDLE = None
+        except Exception:
+            pass
+        return None
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     # Наблюдатель за ценами — один на систему (защита файловой блокировкой).

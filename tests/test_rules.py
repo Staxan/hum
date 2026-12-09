@@ -26,9 +26,8 @@ def _payload(**kw):
         "switch_model": "model-b",
         "max_in": 0.5,
         "max_out": 2.0,
-        "mode": "reserve",
+        "mode": "switch",
         "interval_min": 5,
-        "notify": True,
         "auto_restart": True,
     }
     base.update(kw)
@@ -50,7 +49,7 @@ class NormalizeTest(unittest.TestCase):
 
     def test_switch_mode_requires_model(self):
         with self.assertRaises(ValueError):
-            rules.normalize(_payload(switch_model="", reserve_model="", mode="reserve"))
+            rules.normalize(_payload(switch_model="", reserve_model="", mode="switch"))
 
     def test_interval_minimum_is_one_minute(self):
         with self.assertRaises(ValueError):
@@ -65,10 +64,9 @@ class NormalizeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rules.normalize(_payload(mode="teleport"))
 
-    def test_notify_mode_allows_no_switch_model(self):
-        data = rules.normalize(_payload(mode="notify", switch_model="", reserve_model=""))
-        self.assertEqual(data["mode"], "notify")
-        self.assertIsNone(data["switch_model"])
+    def test_pause_mode_requires_another_model(self):
+        with self.assertRaises(ValueError):
+            rules.normalize(_payload(mode="pause", switch_model="", reserve_model=""))
 
 
 class RulesStorageTest(unittest.TestCase):
@@ -80,7 +78,7 @@ class RulesStorageTest(unittest.TestCase):
         rule = rules.create_rule(_payload())
         self.assertIsInstance(rule["id"], int)
         self.assertEqual(rule["name"], "Экономный")
-        self.assertEqual(rule["mode"], "reserve")
+        self.assertEqual(rule["mode"], "switch")
         self.assertTrue(rule["enabled"])
 
     def test_update_keeps_other_fields(self):

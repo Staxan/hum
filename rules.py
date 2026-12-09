@@ -21,11 +21,27 @@ from typing import Any, Dict, List, Optional
 
 _LOCK = threading.Lock()
 
-# Режимы при превышении порога цены.
-MODE_RESERVE = "reserve"  # переключить на дешёвую модель
-MODE_PAUSE = "pause"      # перевести на страховочную модель и пометить «приостановлено»
-MODE_NOTIFY = "notify"    # ничего не менять, ждать подтверждения
-MODES = (MODE_RESERVE, MODE_PAUSE, MODE_NOTIFY)
+# Режимы при превышении порога цены. В релизе 0.2.0 их ровно два:
+# автоматическое переключение и уведомление с настоящей профильной паузой.
+MODE_SWITCH = "switch"
+MODE_PAUSE = "pause"
+MODES = (MODE_SWITCH, MODE_PAUSE)
+
+# Старые значения встречаются в базах, созданных до 0.2.0. Миграция однозначна:
+# reserve -> switch, notify -> pause. Старый pause уже означал профильную паузу.
+_LEGACY_MODE_MAP = {"reserve": MODE_SWITCH, "notify": MODE_PAUSE, "pause": MODE_PAUSE}
+
+
+def canonical_mode(value: Any, default: str = MODE_SWITCH) -> str:
+    """Проверить актуальный режим API.
+
+    Старые значения допускаются только при миграции существующих строк БД;
+    новый или обновляемый через API объект обязан использовать новый контракт.
+    """
+    mode = str(value or default).strip()
+    if mode in MODES:
+        return mode
+    raise ValueError("Режим может быть: switch или pause")
 
 # Минимальный интервал проверки — одна минута, как договорились.
 MIN_INTERVAL_MIN = 1
@@ -64,16 +80,20 @@ def _connect() -> sqlite3.Connection:
                switch_model  TEXT,
                max_in        REAL,
                max_out       REAL,
-               mode          TEXT NOT NULL DEFAULT 'notify',
+               mode          TEXT NOT NULL DEFAULT 'switch',
                reserve_model TEXT,
                interval_min  INTEGER NOT NULL DEFAULT 15,
-               notify        INTEGER NOT NULL DEFAULT 1,
                auto_restart  INTEGER NOT NULL DEFAULT 1,
                enabled       INTEGER NOT NULL DEFAULT 1,
                created_at    REAL NOT NULL,
                updated_at    REAL NOT NULL
            )"""
     )
+    # Миграция значений режима из 0.1.x. Колонка notify в старой схеме
+    # остаётся технически, но больше не участвует в API и логике.
+    con.execute("UPDATE rules SET mode='switch' WHERE mode='reserve'")
+    con.execute("UPDATE rules SET mode='pause' WHERE mode='notify'")
+    con.commit()
     con.execute(
         """CREATE TABLE IF NOT EXISTS bindings (
                id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,9 +171,7 @@ def normalize(payload: Dict[str, Any], current: Optional[Dict[str, Any]] = None)
         raise ValueError("Укажите целевую модель")
     out["target_model"] = target
 
-    mode = str(payload.get("mode", base.get("mode", MODE_NOTIFY)) or MODE_NOTIFY).strip()
-    if mode not in MODES:
-        raise ValueError("Режим может быть: reserve, pause или notify")
+    mode = canonical_mode(payload.get("mode", base.get("mode", MODE_SWITCH)), MODE_SWITCH)
     out["mode"] = mode
 
     switch = str(payload.get("switch_model", base.get("switch_model", "")) or "").strip()
@@ -161,8 +179,8 @@ def normalize(payload: Dict[str, Any], current: Optional[Dict[str, Any]] = None)
     out["switch_model"] = switch or None
     out["reserve_model"] = reserve or None
 
-    # Без модели переключения режимы reserve/pause бессмысленны.
-    if mode in (MODE_RESERVE, MODE_PAUSE) and not (switch or reserve):
+    # Без модели переключения оба режима бессмысленны.
+    if mode in MODES and not (switch or reserve):
         raise ValueError("Для режима переключения укажите модель, на которую переключаться")
 
     max_in = _as_float(payload.get("max_in", base.get("max_in")), "порог входа")
@@ -180,7 +198,6 @@ def normalize(payload: Dict[str, Any], current: Optional[Dict[str, Any]] = None)
         raise ValueError(f"Интервал проверки — не меньше {MIN_INTERVAL_MIN} минуты")
     out["interval_min"] = interval
 
-    out["notify"] = 1 if payload.get("notify", base.get("notify", 1)) else 0
     out["auto_restart"] = 1 if payload.get("auto_restart", base.get("auto_restart", 1)) else 0
     out["enabled"] = 1 if payload.get("enabled", base.get("enabled", 1)) else 0
     return out
@@ -190,7 +207,9 @@ def normalize(payload: Dict[str, Any], current: Optional[Dict[str, Any]] = None)
 
 def _rule_row(row: sqlite3.Row) -> Dict[str, Any]:
     item = dict(row)
-    item["notify"] = bool(item.get("notify"))
+    # Старые базы могли сохранить колонку notify. В актуальном API она скрыта:
+    # отдельного checkbox больше нет, решение задаёт mode.
+    item.pop("notify", None)
     item["auto_restart"] = bool(item.get("auto_restart"))
     item["enabled"] = bool(item.get("enabled"))
     return item
@@ -225,11 +244,11 @@ def create_rule(payload: Dict[str, Any]) -> Dict[str, Any]:
             cur = con.execute(
                 """INSERT INTO rules
                    (name, target_model, switch_model, max_in, max_out, mode, reserve_model,
-                    interval_min, notify, auto_restart, enabled, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    interval_min, auto_restart, enabled, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (data["name"], data["target_model"], data["switch_model"], data["max_in"],
                  data["max_out"], data["mode"], data["reserve_model"], data["interval_min"],
-                 data["notify"], data["auto_restart"], data["enabled"], now, now),
+                 data["auto_restart"], data["enabled"], now, now),
             )
             con.commit()
             rule_id = int(cur.lastrowid or 0)
@@ -250,11 +269,11 @@ def update_rule(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             con.execute(
                 """UPDATE rules SET name=?, target_model=?, switch_model=?, max_in=?, max_out=?,
-                   mode=?, reserve_model=?, interval_min=?, notify=?, auto_restart=?, enabled=?,
+                   mode=?, reserve_model=?, interval_min=?, auto_restart=?, enabled=?,
                    updated_at=? WHERE id=?""",
                 (data["name"], data["target_model"], data["switch_model"], data["max_in"],
                  data["max_out"], data["mode"], data["reserve_model"], data["interval_min"],
-                 data["notify"], data["auto_restart"], data["enabled"], time.time(), rule_id),
+                 data["auto_restart"], data["enabled"], time.time(), rule_id),
             )
             con.commit()
         finally:

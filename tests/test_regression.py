@@ -64,14 +64,14 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(connector.gateway_running('hefest'))
             self.assertEqual(probe.call_args.args[0].name, 'hefest')
 
-    def test_shared_gateway_is_not_restarted_by_hum(self):
+    def test_shared_gateway_restart_is_asynchronous(self):
         with patch('gateway.status.multiplexer_liveness_for_profile', return_value=(123, {})), patch.object(
             connector.subprocess, 'Popen'
         ) as start:
-            restarted, message = connector.restart_profile('hefest')
-        self.assertFalse(restarted)
-        self.assertIn('вручную', message)
-        start.assert_not_called()
+            result = connector.restart_profile('hefest', asynchronous=True)
+        self.assertTrue(result['ok'])
+        self.assertTrue(result['operation_id'])
+        start.assert_called_once()
 
     def test_catalog_keeps_previous_prices_when_page_fails(self):
         result = lambda price, metadata: (True, {

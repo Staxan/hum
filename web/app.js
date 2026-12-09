@@ -345,16 +345,16 @@ state.rules = [];
 state.bindings = [];
 
 const MODE_LABELS = {
-  reserve: 'Переключение на дешёвую',
-  pause: 'Пауза (страховочная модель)',
-  notify: 'Только уведомление',
+  switch: 'Переключить на другую модель',
+  pause: 'Уведомить и поставить профиль на паузу',
 };
 const EVENT_LABELS = {
   created: 'правило создано',
   updated: 'правило изменено',
   deleted: 'правило удалено',
   bound: 'подключено к агенту',
-  notify: 'ждёт подтверждения',
+  pause: 'профиль на паузе',
+  resumed: 'пауза снята',
   switch: 'переключение',
   switch_confirmed: 'переключение подтверждено',
   return: 'возврат модели',
@@ -410,16 +410,14 @@ function ruleFormHtml(rule, targetModel) {
       </label>
       <label class="field">При превышении
         <select id="rf-mode">
-          <option value="reserve"${r.mode === 'reserve' ? ' selected' : ''}>Переключить на дешёвую</option>
-          <option value="pause"${r.mode === 'pause' ? ' selected' : ''}>Пауза (страховочная модель)</option>
-          <option value="notify"${r.mode === 'notify' ? ' selected' : ''}>Только уведомление</option>
+          <option value="switch"${r.mode === 'switch' ? ' selected' : ''}>Переключить на другую модель</option>
+          <option value="pause"${r.mode === 'pause' ? ' selected' : ''}>Уведомить и поставить профиль на паузу</option>
         </select>
       </label>
       <label class="field">Проверять каждые, мин
         <input id="rf-interval" type="number" min="1" step="1" value="${r.interval_min || 15}">
       </label>
     </div>
-    <label class="check"><input type="checkbox" id="rf-notify"${r.notify ? ' checked' : ''}> Уведомлять перед переключением и ждать подтверждения</label>
     <div class="hint">Целевая модель: <b>${esc(targetModel || r.target_model || '')}</b></div>`;
 }
 
@@ -432,9 +430,8 @@ function readRuleForm(root, targetModel, autoRestart) {
     switch_model: val('#rf-switch').trim(),
     max_in: num('#rf-in'),
     max_out: num('#rf-out'),
-    mode: val('#rf-mode') || 'notify',
+    mode: val('#rf-mode') || 'switch',
     interval_min: Number(val('#rf-interval') || 15),
-    notify: root.querySelector('#rf-notify') ? root.querySelector('#rf-notify').checked : true,
     auto_restart: autoRestart === undefined ? true : !!autoRestart,
   };
 }
@@ -484,7 +481,7 @@ async function openWizard(modelId, agentId) {
     if (!v) { fields.hidden = true; fields.innerHTML = ''; return; }
     const rule = v === 'new' ? null : state.rules.find((r) => String(r.id) === v);
     fields.hidden = false;
-    fields.innerHTML = ruleFormHtml(rule, rule ? rule.target_model : modelId);
+    fields.innerHTML = ruleFormHtml(rule, modelId);
   };
   sel.addEventListener('change', renderFields);
 
@@ -496,9 +493,9 @@ async function openWizard(modelId, agentId) {
       let ruleId = null;
       const v = sel.value;
       if (v) {
-        const target = v === 'new'
-          ? modelId
-          : ((state.rules.find((r) => String(r.id) === v) || {}).target_model || modelId);
+        // Выбранная в мастере модель всегда имеет приоритет. Для существующего
+        // правила обновляем target_model — старый target не подставляется молча.
+        const target = modelId;
         const payload = readRuleForm(fields, target, $('#wz-restart').checked);
         if (!payload.name) throw new Error('Укажите название правила');
         const res = v === 'new'
@@ -516,12 +513,34 @@ async function openWizard(modelId, agentId) {
       closeModal();
       toast(`${agent.label || agentId}: ${targetModel} подключена` +
         (rule ? ` с правилом «${rule.name}»` : ''), 'ok');
+      const operation = res.restart_operation;
+      if (operation && operation.operation_id) {
+        watchRestartOperation(operation.operation_id);
+      }
       await loadAgents(); await loadRules(); render();
     } catch (e) {
       toast(e.message, 'err');
       btn.disabled = false; btn.textContent = 'Подключить';
     }
   });
+}
+
+async function watchRestartOperation(operationId) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const data = await apiJson('/api/operations/restart?id=' + encodeURIComponent(operationId));
+    const operation = data.operation || {};
+    if (operation.state === 'ready') {
+      toast('Общий gateway перезапущен и готов', 'ok');
+      await loadAgents();
+      return;
+    }
+    if (operation.state === 'failed') {
+      toast('Перезапуск gateway не подтверждён: ' + (operation.error || 'неизвестная ошибка'), 'err');
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  toast('Перезапуск gateway ещё выполняется; проверьте журнал операций', 'err');
 }
 
 /* Раздел «Правила» — карточки */
@@ -586,33 +605,34 @@ function openConfirm(ruleId, profileId) {
   const rule = state.rules.find((r) => Number(r.id) === Number(ruleId));
   const name = rule ? rule.name : ('правило ' + ruleId);
   const target = rule ? (rule.switch_model || rule.reserve_model || '—') : '—';
-  const isNotifyOnly = rule && rule.mode === 'notify';
+  const isPaused = rule && rule.mode === 'pause';
   showModal(`
     <div class="modal-head"><h2>${esc(name)}</h2><button class="icon" data-close>×</button></div>
     <div class="modal-body">
       <p>Цена целевой модели вышла за порог. Агент: <b>${esc(profileId)}</b>.</p>
-      ${isNotifyOnly
-        ? '<p class="muted">Режим «только уведомление» — автоматического переключения не будет.</p>'
-        : `<p>Переключить на <b>${esc(target)}</b>?</p>`}
+      <p>${isPaused ? 'Профиль приостановлен. ' : ''}Переключить на <b>${esc(target)}</b>?</p>
     </div>
     <div class="modal-foot">
-      <button class="btn" id="cf-no">${isNotifyOnly ? 'Оставить как есть' : 'Отмена'}</button>
-      ${isNotifyOnly ? '' : '<button class="btn primary" id="cf-go">Переключить</button>'}
+      <button class="btn" id="cf-no">Отмена</button>
+      ${isPaused ? '<button class="btn" id="cf-resume">Продолжить на целевой модели</button>' : ''}
+      <button class="btn primary" id="cf-go">Переключить</button>
     </div>`);
 
   const send = async (action) => {
-    const res = await apiJson(`/api/rules/${ruleId}/confirm`, 'POST', { profile: profileId });
+    const res = await apiJson(`/api/rules/${ruleId}/confirm`, 'POST', { profile: profileId, action });
     if (!res.ok) { toast(res.error || 'Не удалось выполнить', 'err'); return; }
     closeModal();
-    toast(action === 'noop' ? 'Оставлено как есть' : `Переключено на ${res.to || target}`, 'ok');
+    toast(action === 'resume' ? `Работа продолжена на ${res.to || target}` : `Переключено на ${res.to || target}`, 'ok');
     await loadAgents(); await loadRules(); render();
   };
   const no = $('#cf-no');
   if (no) no.addEventListener('click', () => {
-    if (isNotifyOnly) send('noop'); else closeModal();
+    closeModal();
   });
   const go = $('#cf-go');
   if (go) go.addEventListener('click', () => send('switch'));
+  const resume = $('#cf-resume');
+  if (resume) resume.addEventListener('click', () => send('resume'));
 }
 
 /* Журнал */
@@ -666,16 +686,61 @@ document.addEventListener('click', () => {
   } catch (e) { /* нет WebAudio */ }
 }, { once: true });
 
+function notificationPermission() {
+  return ('Notification' in window) ? Notification.permission : 'unsupported';
+}
+
+async function requestNotificationPermission() {
+  if (!('Notification' in window)) {
+    toast('Браузер не поддерживает системные уведомления', 'err');
+    return 'unsupported';
+  }
+  const permission = await Notification.requestPermission();
+  updateNotificationButton();
+  toast(permission === 'granted'
+    ? 'Системные уведомления разрешены'
+    : 'Разрешение системных уведомлений не выдано', permission === 'granted' ? 'ok' : 'err');
+  return permission;
+}
+
+function updateNotificationButton() {
+  const button = $('#btn-notify-permission');
+  if (!button) return;
+  const permission = notificationPermission();
+  button.textContent = permission === 'granted'
+    ? 'Уведомления разрешены'
+    : 'Разрешить системные уведомления';
+  button.disabled = permission === 'granted' || permission === 'unsupported';
+}
+
+function systemNotification(ev) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const note = new Notification(ev.title || 'Hermes hum', {
+      body: ev.body || '', tag: 'hum-' + (ev.id || ev.kind || 'event'),
+    });
+    note.onclick = () => { window.focus(); note.close(); };
+  } catch (e) { /* системное уведомление недоступно — остаётся окно в странице */ }
+}
+
+function testNotification() {
+  beep();
+  const ev = { id: 'test', kind: 'confirm', title: 'Проверка уведомлений hum',
+    body: 'Системное уведомление и звук работают.' };
+  showAlert(ev);
+  systemNotification(ev);
+}
+
 function showAlert(ev) {
   const box = $('#alerts');
   if (!box) return;
-  const kind = ev.kind === 'error' ? 'err' : ev.kind === 'confirm' ? 'warn' : 'ok';
+  const kind = ev.kind === 'error' ? 'err' : (ev.kind === 'confirm' || ev.kind === 'pause') ? 'warn' : 'ok';
   const el = document.createElement('div');
   el.className = 'alert ' + kind;
   el.innerHTML = `<div class="alert-title">${esc(ev.title)}</div>
     <div class="alert-body">${esc(ev.body || '')}</div>
     <div class="alert-actions">
-      ${ev.kind === 'confirm' && ev.rule_id
+      ${(ev.kind === 'confirm' || ev.kind === 'pause') && ev.rule_id
         ? `<button class="mini" data-confirm="${ev.rule_id}" data-profile="${esc(ev.profile_id || '')}">Открыть</button>`
         : ''}
       <button class="mini" data-dismiss>Закрыть</button>
@@ -699,6 +764,7 @@ async function pollEvents() {
     for (const ev of items) {
       lastEventId = Math.max(lastEventId, Number(ev.id));
       showAlert(ev);
+      systemNotification(ev);
       beep();
     }
     if (items.length) localStorage.setItem('hum-last-event', String(lastEventId));
@@ -728,6 +794,11 @@ document.addEventListener('click', async (ev) => {
 
 $('#btn-rules').addEventListener('click', openRules);
 $('#btn-journal').addEventListener('click', openJournal);
+
+/* Кнопки разрешения и теста системных уведомлений. */
+$('#btn-notify-permission')?.addEventListener('click', requestNotificationPermission);
+$('#btn-notify-test')?.addEventListener('click', testNotification);
+updateNotificationButton();
 
 /* ── старт ─────────────────────────────────────────────────────────── */
 (async function start() {
