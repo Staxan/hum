@@ -321,9 +321,9 @@ class CentralInstallTest(unittest.TestCase):
             self.assertTrue((root / "hum" / "backups").is_dir())
             self.assertFalse((central / ".git").exists())
 
-    def test_plugin_manifest_stays_020_and_declares_hook(self):
+    def test_plugin_manifest_declares_current_version_and_hook(self):
         manifest = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 0.2.0", manifest)
+        self.assertIn("version: 0.2.1", manifest)
         self.assertIn("pre_llm_call", manifest)
 
 

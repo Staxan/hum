@@ -121,7 +121,7 @@ def invoke_get(path: str) -> tuple[int, Dict[str, Any]]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hum/0.2.0"
+    server_version = "hum/0.2.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # тише в логах gateway
         pass
