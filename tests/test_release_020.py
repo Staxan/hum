@@ -243,6 +243,9 @@ class AsyncRestartTest(unittest.TestCase):
         helper = Path(__file__).resolve().parents[1] / "restart_helper.py"
         text = helper.read_text(encoding="utf-8")
         self.assertIn('"restart", "--yes", "--detach"', text)
+        # Общий Gateway адресуется явно через default: bare-команда может
+        # перечитать sticky active_profile и остановиться на другом профиле.
+        self.assertIn('"-p", "default", "gateway"', text)
 
     def test_http_api_exposes_restart_operation(self):
         server = importlib.import_module("server")
