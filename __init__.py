@@ -33,9 +33,20 @@ def _ensure_server():
     return _SERVER
 
 
+def _unload() -> None:
+    global _SERVER
+    if _SERVER is not None:
+        from .server import stop
+        stop(_SERVER)
+        _SERVER = None
+
+
 def register(ctx: Any) -> None:
     """Точка входа плагина: сервер, инструменты и профильный hook."""
     _ensure_server()
+    on_unload = getattr(ctx, 'on_unload', None)
+    if _SERVER is not None and callable(on_unload):
+        on_unload(_unload)
     _register_tools(ctx)
     register_hook = getattr(ctx, "register_hook", None)
     if callable(register_hook):

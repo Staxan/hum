@@ -14,15 +14,16 @@
 
 from __future__ import annotations
 
-import fcntl
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:  # обычная загрузка плагина — пакетом
+    from .portable import acquire
     from . import connector, rules
 except ImportError:  # прямой импорт модуля: тесты и отладочный запуск
+    from portable import acquire
     import connector  # type: ignore
     import rules  # type: ignore
 
@@ -31,6 +32,7 @@ TICK_SECONDS = 20
 # Каталог цен нельзя дёргать чаще минуты: страница UnoRouter тяжёлая.
 REFRESH_MIN_SECONDS = 60
 
+_STOP = threading.Event()
 _STARTED = False
 _THREAD: Optional[threading.Thread] = None
 _LAST_REFRESH = 0.0
@@ -324,7 +326,7 @@ def pre_llm_call(**kwargs: Any) -> Optional[Dict[str, str]]:
 
 
 def _loop() -> None:
-    while True:
+    while not _STOP.is_set():
         try:
             _tick()
         except Exception as exc:  # наблюдатель не должен умирать от одной ошибки
@@ -332,7 +334,7 @@ def _loop() -> None:
                 rules.add_event("error", "Сбой проверки правил", str(exc)[:300])
             except Exception:
                 pass
-        time.sleep(TICK_SECONDS)
+        _STOP.wait(TICK_SECONDS)
 
 
 def start() -> Optional[threading.Thread]:
@@ -345,16 +347,28 @@ def start() -> Optional[threading.Thread]:
     if _STARTED:
         return _THREAD
     lock_path: Path = rules.hum_home() / "watcher.lock"
-    try:
-        handle = open(lock_path, "w", encoding="utf-8")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _LOCK_HANDLE = handle
-    except OSError:
+    handle = acquire(lock_path)
+    if handle is None:
         return None
+    _LOCK_HANDLE = handle
+    _STOP.clear()
     _STARTED = True
     _THREAD = threading.Thread(target=_loop, daemon=True, name="hum-watcher")
     _THREAD.start()
     return _THREAD
+
+
+def stop() -> None:
+    """Дождаться конца текущей проверки, затем освободить файл наблюдателя."""
+    global _STARTED, _THREAD, _LOCK_HANDLE
+    _STOP.set()
+    if _THREAD is not None:
+        _THREAD.join()
+        _THREAD = None
+    if _LOCK_HANDLE is not None:
+        _LOCK_HANDLE.close()
+        _LOCK_HANDLE = None
+    _STARTED = False
 
 
 def is_running() -> bool:

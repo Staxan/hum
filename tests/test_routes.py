@@ -127,7 +127,9 @@ assert runtime['api_key'] == 'dummy-secret'
         backup = Path(result['backup'])
         self.assertEqual(backup.read_bytes(), before)
         for path in (env, backup, self.cfg):
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(path.is_file())
+            if os.name != 'nt':
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         data = YAML(typ='safe').load(self.cfg)
         self.assertEqual(data['other'], 'keep')
         name = data['model']['key_env']

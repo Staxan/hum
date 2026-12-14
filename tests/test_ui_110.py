@@ -70,7 +70,7 @@ class ProviderUI(unittest.TestCase):
 
     def test_first_run(self):
         p = self.start()
-        self.assertIn('1.1.0', p.title())
+        self.assertIn('1.1.1', p.title())
         self.assertIn('Подключений пока нет', p.inner_text('body'))
         self.assertTrue(p.is_disabled('.card'))
         p.click('#providers button')

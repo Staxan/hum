@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import logging
@@ -18,11 +17,13 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 try:  # обычная загрузка плагина — пакетом
+    from .portable import acquire
     from . import catalog, connector, favorites, rules, watcher, providers, dashboard
     from .model_check import probe_model
 except ImportError:  # прямой импорт модуля: отладочный запуск и тесты
     import providers, dashboard
     import catalog  # type: ignore
+    from portable import acquire
     import connector  # type: ignore
     import favorites  # type: ignore
     import rules  # type: ignore
@@ -179,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.1.0"
+    server_version = "hum/1.1.1"
 
     def parse_request(self):
         if not super().parse_request():
@@ -269,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({'agents': agent_list(int(days))})
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.1.0', 'has_key': bool(api_key())})
+                                    'version': '1.1.1', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
@@ -427,31 +428,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
+def stop(httpd: ThreadingHTTPServer) -> None:
+    """При выгрузке освободить порт и оба файла блокировок."""
+    global _SERVER_LOCK_HANDLE
+    httpd.shutdown()
+    httpd.server_close()
+    watcher.stop()
+    if _SERVER_LOCK_HANDLE is not None:
+        _SERVER_LOCK_HANDLE.close()
+        _SERVER_LOCK_HANDLE = None
+
+
 def start(port: Optional[int] = None) -> Optional[ThreadingHTTPServer]:
     """Поднять сервер в фоне. Возвращает объект или None, если он уже работает."""
     global PORT, _SERVER_LOCK_HANDLE
     if port:
         PORT = port
     lock_path = rules.hum_home() / "server.lock"
-    try:
-        handle = open(lock_path, "w", encoding="utf-8")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _SERVER_LOCK_HANDLE = handle
-    except OSError:
+    handle = acquire(lock_path)
+    if handle is None:
         return None
+    _SERVER_LOCK_HANDLE = handle
     try:
         httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError:
-        # Гонка между процессом, уже получившим lock, и этим: чужой сервер
-        # обслуживает тот же общий порт — это штатный singleton.
-        try:
-            if _SERVER_LOCK_HANDLE is not None:
-                fcntl.flock(_SERVER_LOCK_HANDLE.fileno(), fcntl.LOCK_UN)
-                _SERVER_LOCK_HANDLE.close()
-                _SERVER_LOCK_HANDLE = None
-        except Exception:
-            pass
-        return None
+        handle.close()
+        _SERVER_LOCK_HANDLE = None
+        raise
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     # Наблюдатель за ценами — один на систему (защита файловой блокировкой).

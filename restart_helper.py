@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+
+if __package__:
+    from . import portable
+else:
+    import portable
 import re
 import tempfile
 import sys
@@ -49,6 +54,24 @@ def _write(operation_id: str, payload: Dict[str, Any]) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.restype = wt.HANDLE
+        kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel.CloseHandle.argtypes = [wt.HANDLE]
+        # SYNCHRONIZE позволяет только ожидать завершения процесса.
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            return ct.get_last_error() != 87  # Недействительный PID.
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -114,7 +137,7 @@ def main(argv: list[str]) -> int:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL, start_new_session=True,
+            stdin=subprocess.DEVNULL, **portable.detached(),
         )
     except Exception as exc:
         state.update(state="failed", error=f"Не удалось запустить рестарт: {exc}")

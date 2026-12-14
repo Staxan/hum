@@ -17,6 +17,11 @@ from __future__ import annotations
 
 import json
 import os
+
+if __package__:
+    from . import portable
+else:
+    import portable
 import re
 import hashlib
 import io
@@ -186,7 +191,7 @@ def apply_model(profile_id: str, model_id: str) -> Tuple[bool, Dict[str, Any]]:
             return False, {"error": "Не удалось сохранить резервную копию config.yaml"}
         undo[config_path] = backup.read_bytes()
         atomic_config_write(config_path, cfg)
-        config_path.chmod(0o600)
+        portable.protect(config_path)
         if read_current_model(config_path)[0] != model_id:
             raise ValueError
         cleared = _clear_overrides(config_path.parent, profile_id, undo)
@@ -211,6 +216,7 @@ def _write_private(path: Path, content: bytes) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
+            portable.protect(Path(tmp))
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -361,7 +367,7 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
             raise ValueError
         undo[path] = backup.read_bytes()
         atomic_config_replace(path, cfg)
-        path.chmod(0o600)
+        portable.protect(path)
         saved = require_readable_config_before_write(path)
         if saved.get('model') != model or saved.get('providers', {}).get(alias) != endpoint:
             raise ValueError
@@ -438,7 +444,7 @@ def restart_profile(profile_id: str, wait_s: int = 90, asynchronous: bool = Fals
         try:
             subprocess.Popen(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL, start_new_session=True,
+                stdin=subprocess.DEVNULL, **portable.detached(),
                 env=dict(os.environ, HERMES_HOME=str(hermes_home())),
             )
         except Exception as exc:
@@ -470,7 +476,7 @@ def restart_profile(profile_id: str, wait_s: int = 90, asynchronous: bool = Fals
     try:
         proc = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **portable.detached(),
         )
     except FileNotFoundError:
         return {"ok": False, "error": "Команда hermes не найдена в PATH"}

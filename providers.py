@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 import socket
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -398,16 +397,9 @@ def test_provider(body) -> str:
 def _write(rows):
     path = _path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as tmp:
-        try:
-            os.fchmod(tmp.fileno(), 0o600)
-            json.dump(rows, tmp, ensure_ascii=False)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    if os.name != 'nt':
+        path.parent.chmod(0o700)
+    connector._write_private(path, json.dumps(rows, ensure_ascii=False).encode('utf-8'))
 
 
 def manage(provider_id, action) -> dict:

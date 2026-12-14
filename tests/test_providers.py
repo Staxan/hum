@@ -216,8 +216,9 @@ class Providers(unittest.TestCase):
         self.assertNotIn('dummy-secret', json.dumps(saved))
         self.assertEqual(p.get_route(saved['id'])['api_key'], 'dummy-secret')
         store = self.home / 'hum' / 'providers.json'
-        self.assertEqual(store.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(store.parent.stat().st_mode & 0o777, 0o700)
+        if os.name != 'nt':
+            self.assertEqual(store.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(store.parent.stat().st_mode & 0o777, 0o700)
         with self.assertRaises(ValueError):
             p.save(ticket)
         self.assertEqual(p.check(saved['id'], 'm')['reply'], 'OK')
