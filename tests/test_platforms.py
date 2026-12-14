@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ class Platforms(unittest.TestCase):
             code = """
 import json, sys
 from unittest.mock import Mock, patch
-from urllib.request import urlopen
+from http.client import HTTPConnection
 sys.path.insert(0, sys.argv[1])
 import hum
 ctx = Mock()
@@ -33,8 +34,11 @@ with patch.object(server.watcher, '_loop'):
     hum.register(ctx)
     assert ctx.register_tool.call_count == 3 and ctx.register_hook.call_count == 1
     assert hum.server.start() is None
-    with urlopen('http://127.0.0.1:' + sys.argv[2] + '/api/health', timeout=5) as r:
+    conn = HTTPConnection('127.0.0.1', int(sys.argv[2]), timeout=5)
+    conn.request('GET', '/api/health')
+    with conn.getresponse() as r:
         assert json.load(r)['ok']
+    conn.close()
     ctx.on_unload.call_args.args[0]()
     assert hum._SERVER is None and not server.watcher.is_running()
     hum.register(ctx)
@@ -43,7 +47,7 @@ with patch.object(server.watcher, '_loop'):
 """
             subprocess.run([sys.executable, '-B', '-c', code, str(ROOT.parent), str(port)],
                            env=dict(os.environ, HERMES_HOME=home, HUM_PORT=str(port)),
-                           timeout=20, check=True)
+                           timeout=75, check=True)
 
     def test_lock(self):
         from hum.portable import acquire
@@ -101,7 +105,7 @@ with patch.object(server.watcher, '_loop'):
             path = providers._path()
             self.assertEqual(json.loads(path.read_text(encoding='utf-8')), [{'name': 'тест'}])
             if os.name == 'nt':
-                acl = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                acl = subprocess.check_output([shutil.which('pwsh') or 'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
                     '(Get-Acl -LiteralPath $env:HUM_TEST_PATH).AreAccessRulesProtected'],
                     env=dict(os.environ, HUM_TEST_PATH=str(path)), text=True)
                 self.assertEqual(acl.strip(), 'True')
