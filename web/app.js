@@ -4,6 +4,7 @@
 const state = {
   models: [],
   agents: [],
+  provider: '',
   favs: new Set(),
   // pin/pout — пустая строка, а не 0: условие фильтра «!== ''» отсеивает всё,
   // у чего цена выше 0, и при стартовом 0 в таблице оставались только бесплатные.
@@ -52,6 +53,8 @@ function toast(msg, kind) {
 
 /* ── загрузка ──────────────────────────────────────────────────────── */
 async function loadCatalog(refresh) {
+  if (!connected(providerById(state.provider))) return;
+  const version = ++catalogVersion, provider = state.provider;
   const sub = $('#sub');
   sub.textContent = refresh ? 'Обновляю цены и доступность…' : 'Загружаю каталог…';
   try {
@@ -59,14 +62,18 @@ async function loadCatalog(refresh) {
     // поэтому таймаут заведомо больше: обрыв на середине выглядит как пустой каталог.
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 180000);
-    const r = await fetch('/api/catalog' + (refresh ? '?refresh=1' : ''), { signal: ctrl.signal });
+    const r = await fetch('/api/catalog?provider=' + encodeURIComponent(provider) + (refresh ? '&refresh=1' : ''), { signal: ctrl.signal });
     clearTimeout(timer);
     const data = await r.json();
+    if (version !== catalogVersion) return;
+    if (!r.ok || data.error) throw Error(data.error || 'HTTP ' + r.status);
     state.models = data.models || [];
+    if (provider === 'unorouter') providerById(provider).catalogSize = state.models.length;
     state.favs = new Set(data.favorites || []);
     const src = data.sources || {};
     const bits = [`${state.models.length} моделей`];
-    if (src.page_metadata) bits.push('цены UnoRouter');
+    if (provider !== 'unorouter') bits.push(sourceName(providerById(provider)));
+    else if (src.page_metadata) bits.push('цены UnoRouter');
     else if (!data.stale) bits.push('цены сейчас недоступны');
     if (src.api_models) bits.push('список API');
     if (data.stale) bits.push('⚠ показаны прошлые данные');
@@ -74,16 +81,9 @@ async function loadCatalog(refresh) {
     fillVendors();
     render();
   } catch (e) {
+    if (version !== catalogVersion) return;
     sub.textContent = 'Ошибка загрузки: ' + e.message;
   }
-}
-
-async function loadAgents() {
-  try {
-    const r = await fetch('/api/agents');
-    const d = await r.json();
-    state.agents = d.agents || [];
-  } catch (e) { state.agents = []; }
 }
 
 function fillVendors() {
@@ -103,11 +103,13 @@ function visible() {
     if (q && !(m.id.toLowerCase().includes(q) || (m.vendor || '').toLowerCase().includes(q))) return false;
     if (f.type && m.type !== f.type) return false;
     if (f.price === 'free' && !m.is_free) return false;
-    if (f.price === 'paid' && m.is_free) return false;
+    const unknown = !m.is_free && m.input_price == null && m.output_price == null;
+    if (f.price === 'unknown' && !unknown) return false;
+    if (f.price === 'paid' && (m.is_free || unknown)) return false;
     if (f.vendor && m.vendor !== f.vendor) return false;
     if (f.ctx && (m.context_window || 0) < f.ctx) return false;
-    if (f.pin !== '' && (m.input_price === null || m.input_price > f.pin)) return false;
-    if (f.pout !== '' && (m.output_price === null || m.output_price > f.pout)) return false;
+    if (f.pin !== '' && (m.input_price == null || m.input_price > f.pin)) return false;
+    if (f.pout !== '' && (m.output_price == null || m.output_price > f.pout)) return false;
     if (f.tools.has('online') && !m.online) return false;
     if (f.tools.has('tools') && !m.supports_tools) return false;
     if (f.tools.has('vision') && !m.supports_vision) return false;
@@ -151,19 +153,19 @@ function row(m) {
     <td class="c-fav"><button class="star ${isFav ? 'on' : ''}" data-fav="${esc(m.id)}" title="В избранное">★</button></td>
     <td>
       <div class="model-name">${esc(m.id)}</div>
-      <div>${tags}</div>
+      <div>${tags} <span class="blue">${state.agents.filter(a => a.provider_id === state.provider && a.model === m.id).map(a => esc(a.label || a.id)).join(', ')}</span></div>
     </td>
     <td class="vendor">${esc(m.vendor || '—')}</td>
     <td class="price">${fmtPrice(m.input_price)}${dIn}</td>
     <td class="price">${fmtPrice(m.output_price)}${dOut}</td>
     <td class="price">${fmtCtx(m.context_window)}</td>
-    <td><span class="dot ${m.online ? 'on' : 'off'}"></span>${m.online ? 'доступна' : 'недоступна'}</td>
+    <td><span class="dot ${m.online ? 'on' : 'off'}"></span>${m.online == null ? 'не проверена' : m.online ? 'доступна' : 'недоступна'}</td>
     <td class="price">${m.success_rate !== null && m.success_rate !== undefined ? m.success_rate + '%' : '—'}</td>
     <td class="price">${fmtLat(m.avg_latency_ms)}</td>
     <td class="muted">${fmtDate(m.release_ts)}</td>
     <td class="c-act">
       <div class="act">
-        <button class="mini" data-check="${esc(m.id)}" ${m.is_free ? '' : 'disabled title="Проверяются только бесплатные модели"'}>Проверить</button>
+        <button class="mini" data-check="${esc(m.id)}" ${m.is_free || state.provider !== 'unorouter' ? '' : 'disabled title="Проверяются только бесплатные модели"'}>Проверить</button>
         <button class="mini" data-connect="${esc(m.id)}">Подключить</button>
       </div>
       <div class="check-res" data-res="${esc(m.id)}"></div>
@@ -185,29 +187,34 @@ document.addEventListener('click', async (ev) => {
   const favBtn = ev.target.closest('[data-fav]');
   if (favBtn) {
     const id = favBtn.dataset.fav;
-    const r = await fetch('/api/favorite', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: id }),
-    }).then((x) => x.json());
-    if (r.favorite) state.favs.add(id); else state.favs.delete(id);
-    render();
+    const provider = state.provider;
+    favBtn.disabled = true;
+    try {
+      const r = await apiJson('/api/favorite', 'POST', { provider, model: id });
+      if (provider !== state.provider) return;
+      if (r.error) throw Error(r.error);
+      if (r.favorite) state.favs.add(id); else state.favs.delete(id);
+      render();
+    } catch (e) { toast(e.message, 'err'); }
+    finally { favBtn.disabled = false; }
     return;
   }
 
   const chk = ev.target.closest('[data-check]');
   if (chk) {
     const id = chk.dataset.check;
+    if (!state.models.find(m => m.id === id)?.is_free && !confirm('Проверка отправит запрос модели. Возможны расходы. Продолжить?')) return;
     chk.disabled = true; chk.textContent = 'Проверяю…';
     const res = document.querySelector(`[data-res="${CSS.escape(id)}"]`);
     if (res) res.textContent = '';
     try {
       const r = await fetch('/api/check', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: id }),
+        body: JSON.stringify({ provider: state.provider, model: id }),
       }).then((x) => x.json());
       if (r.ok) {
         chk.classList.add('ok'); chk.textContent = 'Работает';
-        if (res) res.textContent = '«' + r.prompt.slice(0, 40) + '…» → ' + r.reply.slice(0, 90);
+        if (res) res.textContent = '«' + (r.prompt || '').slice(0, 40) + '…» → ' + (r.reply || '').slice(0, 90);
         toast(id + ' — модель отвечает', 'ok');
       } else {
         chk.classList.add('bad'); chk.textContent = 'Ошибка';
@@ -223,7 +230,8 @@ document.addEventListener('click', async (ev) => {
 
   const con = ev.target.closest('[data-connect]');
   if (con) {
-    openDropdown(con, con.dataset.connect);
+    if ($('#target').value) openWizard(con.dataset.connect, $('#target').value);
+    else openDropdown(con, con.dataset.connect);
     return;
   }
 
@@ -244,7 +252,7 @@ function openDropdown(btn, modelId) {
   dd.innerHTML = state.agents.map((a) => `
     <button data-agent="${esc(a.id)}" data-model="${esc(modelId)}">
       <div class="ag-name">
-        ${a.model === modelId ? '<span class="dot on"></span>' : ''}
+        ${a.provider_id === state.provider && a.model === modelId ? '<span class="dot on"></span>' : ''}
         ${esc(a.label)}
         ${a.running === false ? '<span class="tag off">не запущен</span>' : ''}
       </div>
@@ -314,6 +322,7 @@ $('#btn-refresh').addEventListener('click', async (e) => {
 
 $('#btn-checkall').addEventListener('click', async (e) => {
   const btn = e.target;
+  const provider = state.provider;
   const free = state.models.filter((m) => m.is_free);
   if (!free.length) { toast('Бесплатных моделей нет', 'err'); return; }
   if (!confirm(`Проверить ${free.length} бесплатных моделей? Каждой будет отправлен один короткий запрос.`)) return;
@@ -325,15 +334,15 @@ $('#btn-checkall').addEventListener('click', async (e) => {
     try {
       const r = await fetch('/api/check', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: m.id }),
+        body: JSON.stringify({ provider, model: m.id }),
       }).then((x) => x.json());
+      if (provider !== state.provider) continue;
       const cell = document.querySelector(`[data-res="${CSS.escape(m.id)}"]`);
-      if (r.ok) { ok++; if (cell) cell.textContent = 'Работает: ' + r.reply.slice(0, 80); }
+      if (r.ok) { ok++; if (cell) cell.textContent = 'Работает: ' + (r.reply || '').slice(0, 80); }
       else { fail++; if (cell) cell.textContent = r.error || 'не отвечает'; }
     } catch (e) { fail++; }
     const b = document.querySelector(`[data-check="${CSS.escape(m.id)}"]`);
     if (b) { b.classList.toggle('ok', fail === 0 && ok > 0); }
-    render();
   }
   btn.disabled = false;
   btn.textContent = 'Проверить все бесплатные';
@@ -447,25 +456,27 @@ function closeModal() { $('#modal-root').innerHTML = ''; }
 
 /* Мастер подключения: модель + агент + правило */
 async function openWizard(modelId, agentId) {
-  await loadRules();
+  const provider = state.provider;
+  if (provider === 'unorouter') await loadRules();
+  if (provider !== state.provider) return;
   const agent = state.agents.find((a) => a.id === agentId) ||
     { id: agentId, label: agentId, model: '' };
   showModal(`
     <div class="modal-head"><h2>Подключение модели</h2><button class="icon" data-close>×</button></div>
     <div class="modal-body">
       <div class="summary">
-        <div><span class="lbl">Модель</span><b>${esc(modelId)}</b></div>
+        <div><span class="lbl">Модель</span><b>${esc(providerById(provider).name)} / ${esc(modelId)}</b></div>
         <div><span class="lbl">Агент</span><b>${esc(agent.label || agent.id)}</b>
-          <span class="muted"> · сейчас: ${esc(agent.model || 'не задана')}</span></div>
+          <span class="muted"> · сейчас: ${esc(providerById(agent.provider_id)?.name || agent.provider_id)} / ${esc(agent.model || 'не задана')}</span></div>
       </div>
-      <label class="field">Правило автопереключения
+      ${provider === 'unorouter' ? `<label class="field">Правило автопереключения
         <select id="wz-rule">
           <option value="">— без правила —</option>
           <option value="new">+ Новое правило</option>
           ${state.rules.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}
         </select>
       </label>
-      <div id="wz-fields" hidden></div>
+      <div id="wz-fields" hidden></div>` : '<p>Проверка модели может тарифицироваться провайдером.</p>'}
       <label class="check"><input type="checkbox" id="wz-restart" checked> Перезагрузить Hermes после подключения</label>
       <div class="hint">Перезагрузка затрагивает все gateway сразу — агенты не отвечают 10–30 секунд.</div>
     </div>
@@ -483,7 +494,7 @@ async function openWizard(modelId, agentId) {
     fields.hidden = false;
     fields.innerHTML = ruleFormHtml(rule, modelId);
   };
-  sel.addEventListener('change', renderFields);
+  sel?.addEventListener('change', renderFields);
 
   $('#wz-go').addEventListener('click', async () => {
     const btn = $('#wz-go');
@@ -491,7 +502,7 @@ async function openWizard(modelId, agentId) {
     try {
       let rule = null;
       let ruleId = null;
-      const v = sel.value;
+      const v = sel?.value;
       if (v) {
         // Выбранная в мастере модель всегда имеет приоритет. Для существующего
         // правила обновляем target_model — старый target не подставляется молча.
@@ -506,7 +517,7 @@ async function openWizard(modelId, agentId) {
       }
       const targetModel = rule ? rule.target_model : modelId;
       const res = await apiJson('/api/connect', 'POST', {
-        model: targetModel, profile: agentId,
+        provider, model: targetModel, profile: agentId,
         restart: $('#wz-restart').checked, rule_id: ruleId,
       });
       if (!res.ok) throw new Error(res.error || 'Не удалось подключить');
@@ -724,6 +735,7 @@ function systemNotification(ev) {
 }
 
 function testNotification() {
+  $('#settings').close();
   beep();
   const ev = { id: 'test', kind: 'confirm', title: 'Проверка уведомлений hum',
     body: 'Системное уведомление и звук работают.' };
@@ -764,8 +776,8 @@ async function pollEvents() {
     for (const ev of items) {
       lastEventId = Math.max(lastEventId, Number(ev.id));
       showAlert(ev);
-      systemNotification(ev);
-      beep();
+      if ($('#system').checked) systemNotification(ev);
+      if ($('#sound').checked) beep();
     }
     if (items.length) localStorage.setItem('hum-last-event', String(lastEventId));
   } catch (e) { /* сеть недоступна — следующий тик */ }
@@ -800,11 +812,328 @@ $('#btn-notify-permission')?.addEventListener('click', requestNotificationPermis
 $('#btn-notify-test')?.addEventListener('click', testNotification);
 updateNotificationButton();
 
-/* ── старт ─────────────────────────────────────────────────────────── */
-(async function start() {
-  await loadAgents();
-  await loadRules();
-  await loadCatalog(false);
-  pollEvents();
-  setInterval(pollEvents, 3000);
-})();
+/* Обзор. Порядок хранится по ID, независимо от порядка ответа API. */
+let providers = [], pins = [], dragged = null;
+let catalogVersion = 0, agentsVersion = 0;
+const providerById = id => providers.find(p => p.id === id);
+const ordered = () => [...pins.map(providerById).filter(Boolean), ...providers.filter(p => !pins.includes(p.id))];
+const fmt = n => n == null ? '—' : Number(n).toLocaleString('ru-RU');
+const sourceName = p => ({custom:'Пользовательский', builtin:'Из профилей · неполный список', profiles:'Из профилей · неполный список', manual:'Заданы вручную', api:'Список API', catalog:'Каталог UnoRouter'})[p.source] || p.source || '';
+
+const connected = p => p?.enabled && p.has_key;
+function drawProviders() {
+  const list = ordered();
+  $('#total').textContent = list.length;
+  $('nav').innerHTML = [{id:'', name:'Обзор'}, ...list.filter(connected)].map(p =>
+    `<button class="btn ${state.provider === p.id ? 'active' : ''}" data-page="${esc(p.id)}">${esc(p.name)}</button>`).join('');
+  $('#providers').innerHTML = list.map((p, i) => {
+    const pinned = pins.includes(p.id);
+    const count = state.agents.filter(a => a.provider_id === p.id && a.model).length;
+    return `<section class="provider line" data-id="${esc(p.id)}">
+      <span class="handle" draggable="${pinned}">${pinned ? '⠿' : '·'}</span>
+      <button class="pin ${pinned ? 'pinned' : ''}" title="${pinned ? 'Открепить' : 'Закрепить'}" aria-pressed="${pinned}"></button>
+      <button class="line grow btn plain" data-page="${esc(p.id)}" ${connected(p) ? '' : 'disabled'}>
+        <span class="avatar" style="--h:${i % 2 ? 265 : 218}">${esc(p.name[0])}</span>
+        <b class="blue">${esc(p.name)}</b><small>${esc(sourceName(p))}</small>
+        ${!p.enabled ? '<small>Выключен</small>' : ''}${!p.has_key ? '<small>Нет ключа</small>' : ''}
+        ${p.in_use ? '<small>Используется</small>' : ''}
+        <span class="push">Модели · ${p.id === 'unorouter' ? p.catalogSize ?? p.models?.length ?? '—' : p.models?.length ?? '—'}</span><span>Агенты · ${count}</span>
+      </button>
+      ${pinned && i ? '<button class="btn plain up" title="Поднять выше">↑</button>' : ''}
+      ${connected(p) ? `<button class="btn plain blue arrow" data-page="${esc(p.id)}">Каталог →</button>` : ''}
+      ${p.editable ? `<div class="line actions">
+        <button class="btn" data-action="edit">Изменить</button>
+        <button class="btn" data-action="${p.enabled ? 'disable' : 'enable'}">${p.enabled ? 'Выключить' : 'Включить'}</button>
+        <button class="btn" data-action="delete" ${p.in_use ? 'disabled title="Сначала переключите агентов на другого провайдера"' : ''}>Удалить</button></div>` : '<small>Управляется в профиле</small>'}
+    </section>`;
+  }).join('') || `<section class="provider line">
+    <b>Подключений пока нет</b><span class="muted">Выберите UnoRouter, Xingchi или другой API.</span>
+    <button class="btn primary push" data-add>Добавить подключение</button></section>`;
+}
+function savePins() {
+  localStorage.setItem('hum-pins', JSON.stringify(pins));
+  drawProviders();
+}
+function reorder(from, to) {
+  const pos = pins.indexOf(to);
+  if (pos < 0 || !pins.includes(from)) return;
+  pins.splice(pins.indexOf(from), 1);
+  pins.splice(pos, 0, from);
+  savePins();
+}
+async function manage(p, action, button) {
+  if (action === 'edit') return providerWizard(p);
+  const warning = p.in_use ? 'Провайдер используется агентами. ' : '';
+  if ((action === 'delete' || (action === 'disable' && p.in_use)) &&
+      !confirm(`${warning}${button.textContent} «${p.name}»?`)) return;
+  button.parentElement.inert = true;
+  try {
+    const result = await apiJson('/api/providers/manage', 'POST', {provider_id:p.id, action});
+    if (result.error) throw Error(result.error);
+    await loadProviders();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { button.parentElement.inert = false; }
+}
+const rows = $('#providers');
+rows.onclick = e => {
+  if (e.target.closest('[data-add]')) return providerWizard();
+  const id = e.target.closest('.provider')?.dataset.id;
+  const button = e.target.closest('[data-action]');
+  if (button) return manage(providerById(id), button.dataset.action, button);
+  if (e.target.closest('.pin')) {
+    pins = pins.includes(id) ? pins.filter(x => x !== id) : [...pins, id];
+    savePins();
+  }
+  if (e.target.closest('.up')) reorder(id, pins[pins.indexOf(id)-1]);
+};
+rows.ondragstart = e => {
+  if (!e.target.matches('.handle')) return;
+  dragged = e.target.closest('.provider').dataset.id;
+  e.dataTransfer.setData('text/plain', dragged);
+};
+rows.ondragover = e => { if (dragged) e.preventDefault(); };
+rows.ondrop = e => {
+  e.preventDefault();
+  reorder(dragged, e.target.closest('.provider')?.dataset.id);
+  dragged = null;
+};
+rows.ondragend = () => { dragged = null; };
+
+function drawAgents() {
+  const target = $('#target'), current = target.value;
+  target.replaceChildren(new Option('Выбрать агента', ''), ...state.agents.map(a => new Option(a.label || a.id, a.id)));
+  target.value = state.agents.some(a => a.id === current) ? current : '';
+  $('#summary').textContent = `${state.agents.filter(a => a.model).length} с моделью`;
+  $('#cards').innerHTML = state.agents.map((a, i) => {
+    const p = providerById(a.provider_id), label = a.label || a.id;
+    const status = a.running === true ? 'Запущен' : a.running === false ? 'Остановлен' : 'Статус неизвестен';
+    const tokens = a.tokens >= 1e6 ? fmt(Math.round(a.tokens / 10000) / 100) + ' млн' : fmt(a.tokens);
+    const dest = connected(p) ? p : ordered().find(connected);
+    return `<button class="card" ${dest ? `data-page="${esc(dest.id)}"` : 'disabled'} data-target="${esc(a.id)}">
+      <span class="line"><span title="Gateway · ${status}" class="avatar ${a.running == null ? '' : a.running ? 'running' : 'stopped'}" style="--h:${214 + 57*i}">${esc(label[0])}</span>
+      <b>${esc(label)}</b><span class="push blue">${esc(p?.name || a.provider_id || 'Выбрать модель')} ↗</span></span>
+      <span class="model" title="${esc(a.model)}">${esc(a.model || 'Модель не назначена')}</span>
+      ${a.stats_error ? `<small>${esc(a.stats_error)}</small>` : ''}
+      <span class="stats"><span title="${fmt(a.tokens)}"><small>Токены</small>${tokens}</span>
+      <span><small>Запросы</small>${fmt(a.requests)}</span>
+      <span><small>Списано</small>${a.cost == null ? '—' : '$' + Number(a.cost).toFixed(2)}</span></span></button>`;
+  }).join('') || 'Агенты не найдены';
+}
+async function loadAgents() {
+  const version = ++agentsVersion;
+  $('#cards').textContent = 'Загрузка…';
+  try {
+    const data = await apiJson('/api/agents?days=' + $('#period').value);
+    if (version !== agentsVersion) return;
+    if (data.error) throw Error(data.error);
+    state.agents = data.agents || [];
+    drawAgents();
+    drawProviders();
+  } catch (e) {
+    if (version === agentsVersion) $('#cards').textContent = 'Не удалось загрузить агентов. ' + e.message;
+  }
+}
+async function loadProviders() {
+  try {
+    const data = await apiJson('/api/providers');
+    if (data.error) throw Error(data.error);
+    providers = data.providers;
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem('hum-pins')); } catch {}
+    pins = Array.isArray(saved) ? [...new Set(saved)].filter(providerById) : providers.map(p => p.id);
+    drawProviders();
+    drawAgents();
+  } catch (e) { $('#providers').textContent = 'Не удалось загрузить провайдеров. ' + e.message; }
+}
+function go(id, agent = '') {
+  const p = providerById(id);
+  if (id && !connected(p)) return;
+  const changed = state.provider !== id;
+  ++catalogVersion;
+  state.provider = id;
+  $('#overview').hidden = !!p;
+  $('#catalog').hidden = !p;
+  drawProviders();
+  if (p) {
+    $('#provider-title').textContent = p.name;
+    $('#target').value = agent;
+    $('#btn-rules').hidden = $('#btn-checkall').hidden = id !== 'unorouter';
+    state.models = [];
+    state.favs.clear();
+    if (changed) {
+      for (const input of document.querySelectorAll('.filters input')) {
+        if (input.type === 'checkbox') input.checked = false;
+        else input.value = '';
+        input.dispatchEvent(new Event(input.type === 'checkbox' ? 'change' : 'input'));
+      }
+      $('#chips-type .chip').click();
+      $('#chips-price .chip').click();
+      document.querySelectorAll('#chips-tool .active').forEach(el => el.click());
+      state.filters.vendor = $('#vendor').value = '';
+    }
+    render();
+    loadCatalog(false);
+  }
+  scrollTo(0, 0);
+}
+document.addEventListener('click', e => {
+  const tab = e.target.closest('[data-page]');
+  if (tab) go(tab.dataset.page, tab.dataset.target ?? (tab.dataset.page ? $('#target').value : ''));
+  if (tab?.dataset.page === '') $('#target').value = '';
+});
+$('#reload').onclick = () => { loadProviders(); loadAgents(); };
+$('#gear').onclick = () => $('#settings').showModal();
+$('#settings .icon').onclick = () => $('#settings').close();
+$('#default-period').innerHTML = $('#period').innerHTML;
+function period(days) {
+  $('#period').value = $('#default-period').value = days;
+  localStorage.setItem('hum-days', days);
+}
+period(localStorage.getItem('hum-days') || '7');
+$('#period').onchange = $('#default-period').onchange = e => { period(e.target.value); loadAgents(); };
+function density(dense) {
+  $('#cards').classList.toggle('dense', dense);
+  $('#dense').textContent = dense ? '▦ Карточки' : '☷ Список';
+  localStorage.setItem('hum-dense', dense);
+}
+density(localStorage.getItem('hum-dense') === 'true');
+$('#dense').onclick = () => density(!$('#cards').classList.contains('dense'));
+for (const id of ['sound','system']) {
+  const field = $('#' + id);
+  field.checked = localStorage.getItem('hum-' + id) !== 'false';
+  field.onchange = () => localStorage.setItem('hum-' + id, field.checked);
+}
+
+/* Мастер добавления. Ключ хранится только в поле текущего диалога. */
+const presets = [
+  {name:'UnoRouter', base_url:'https://api.unorouter.com/v1', api_mode:'chat_completions'},
+  {name:'Xingchi', base_url:'https://api.xingchiapi.com/v1', api_mode:'codex_responses'},
+];
+$('#add').onclick = () => providerWizard();
+function providerWizard(edit) {
+  const box = $('#wizard');
+  box.innerHTML = `
+    <div class="line"><h2 id="wizard-title">${edit ? 'Изменить подключение' : 'Добавить провайдера'}</h2><button class="icon push" aria-label="Закрыть">×</button></div>
+    ${edit?.in_use ? '<p>Провайдер используется агентами. Проверьте настройки перед сохранением.</p>' : ''}
+    <div class="steps"><i></i><i></i><i></i><i></i></div>
+    <small class="blue" id="progress"></small>
+    <section><h2>Подключение к API</h2>
+      <label class="field" ${edit ? 'hidden' : ''}>Провайдер<select id="preset"><option value="">Другой API</option></select></label>
+      <label class="field">Название<input id="nm" maxlength="32" placeholder="Мой провайдер"></label>
+      <label class="field">Базовый URL<input id="url" type="url" placeholder="https://api.example.com/v1"></label>
+      <label class="field">Протокол<select id="mode"><option value="chat_completions">OpenAI · Chat Completions</option><option value="codex_responses">OpenAI · Responses</option></select></label>
+      <label class="field">API-ключ<input id="key" type="password" autocomplete="off"></label>
+    </section>
+    <section><h2>Список моделей</h2>
+      <label class="field">Источник<select id="method"><option value="api">Загрузить через /models</option><option value="manual">Указать вручную</option></select></label>
+      <label class="field" hidden>ID моделей по одному в строке<textarea rows="5" id="ids"></textarea></label>
+      <p>Если /models не поддерживается, укажите модели вручную.</p>
+    </section>
+    <section><h2>Проверка модели</h2>
+      <label class="field">Модель для короткого запроса<select id="test"></select></label>
+      <p>Выбранная модель получит короткое сообщение. Возможны расходы по тарифу провайдера.</p>
+    </section>
+    <section><h2>Подтверждение</h2><p>✓ Модель ответила</p>
+      <div class="summary" id="confirmation"></div>
+      <small>Модели агентов останутся прежними.</small>
+    </section>
+    <p id="err" role="alert"></p>
+    <div class="line"><button class="btn" id="back"></button><button class="btn primary push" id="next"></button></div>`;
+  const next = $('#next'), back = $('#back'), key = $('#key'), error = $('#err');
+  function fill(p) {
+    $('#nm').value = p?.name || '';
+    $('#url').value = p?.base_url || '';
+    $('#mode').value = p?.api_mode || 'chat_completions';
+    key.value = '';
+  }
+  presets.forEach(p => $('#preset').add(new Option(p.name, p.name)));
+  $('#preset').onchange = e => fill(presets.find(p => p.name === e.target.value));
+  let step = 0, models = [], ticket = '';
+  function show(n) {
+    step = n;
+    if (n < 3) ticket = '';
+    error.textContent = '';
+    $('#progress').textContent = `ШАГ ${n+1} ИЗ 4`;
+    box.querySelectorAll('.steps i').forEach((el,i) => el.classList.toggle('done', i <= n));
+    box.querySelectorAll('section').forEach((el,i) => { el.hidden = i !== n; });
+    back.textContent = n ? 'Назад' : 'Отмена';
+    next.textContent = ['Далее →','Далее →','Проверить',edit ? 'Сохранить изменения' : 'Добавить провайдера'][n];
+    box.scrollTop = 0;
+  }
+  box.querySelector('.icon').onclick = () => box.close();
+  box.oncancel = e => { if (next.disabled) e.preventDefault(); };
+  box.onclose = () => { key.value = ''; ticket = ''; box.replaceChildren(); };
+  back.onclick = () => step ? show(step-1) : box.close();
+  $('#method').onchange = e => { $('#ids').parentElement.hidden = e.target.value !== 'manual'; };
+  if (edit) {
+    fill(edit);
+    if (edit.has_key) key.placeholder = 'Оставьте пустым, чтобы сохранить ключ';
+    $('#ids').value = (edit.models || []).join('\n');
+    $('#method').value = edit.source === 'manual' ? 'manual' : 'api';
+    $('#method').dispatchEvent(new Event('change'));
+  }
+  async function request(action, data) {
+    const result = await apiJson('/api/providers/' + action, 'POST', data);
+    if (result.error) throw Error(result.error);
+    return result;
+  }
+  next.onclick = async () => {
+    const name = $('#nm').value.trim(), base_url = $('#url').value.trim();
+    const manual = $('#method').value === 'manual', api_mode = $('#mode').value;
+    const draft = {name, base_url, api_mode, manual, api_key:key.value.trim(), models:[], model:''};
+    if (edit) draft.edit_id = edit.id;
+    const controls = box.querySelectorAll('button,input,select,textarea');
+    controls.forEach(el => { el.disabled = true; });
+    const caption = next.textContent;
+    next.textContent = 'Подождите…';
+    error.textContent = '';
+    try {
+      if (step === 0) {
+        if (!name || providers.some(p => p.id !== edit?.id && p.name.toLowerCase() === name.toLowerCase())) throw Error('Укажите уникальное название');
+        let url;
+        try { url = new URL(base_url); } catch {}
+        if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+          throw Error('Нужен HTTPS-адрес без ключей и параметров');
+        if (!draft.api_key && !edit?.has_key) throw Error('Укажите API-ключ');
+        if (!draft.api_key && base_url !== edit.base_url) throw Error('При изменении адреса укажите новый ключ API');
+      } else if (step === 1) {
+        const ids = manual ? $('#ids').value.split(/\s+/) : (await request('models', draft)).models;
+        models = [...new Set((ids || []).filter(Boolean))];
+        if (!models.length) throw Error('Список пуст. Укажите хотя бы одну модель вручную.');
+        $('#test').replaceChildren(...models.map(id => new Option(id,id)));
+      } else if (step === 2) {
+        const model = $('#test').value;
+        ticket = (await request('test', {...draft, models, model})).ticket;
+        if (!ticket) throw Error('Проверка не подтверждена. Повторите запрос.');
+        $('#confirmation').innerHTML = `<b>${esc(name)}</b><span>${esc(base_url)}</span>
+          <span>${esc($('#mode').selectedOptions[0].text)}</span>
+          <span>${manual ? 'Заданы вручную' : 'Каталог /models'} · ${models.length}</span>
+          <span>Проверена · ${esc(model)}</span>`;
+      } else {
+        const {provider} = await request('save', {ticket});
+        if (!provider?.id) throw Error('Не удалось подтвердить сохранение');
+        const index = providers.findIndex(p => p.id === provider.id);
+        if (index < 0) providers.push(provider);
+        else providers[index] = provider;
+        drawAgents();
+        box.close();
+        go(connected(provider) ? provider.id : '');
+        toast(edit ? 'Изменения сохранены' : 'Провайдер добавлен', 'ok');
+        return;
+      }
+      show(step+1);
+    } catch (e) {
+      next.textContent = caption;
+      error.textContent = draft.api_key ? e.message.replaceAll(draft.api_key, '•••') : e.message;
+    } finally { controls.forEach(el => { el.disabled = false; }); }
+  };
+  show(0);
+  box.showModal();
+  $(edit ? '#nm' : '#preset').focus();
+}
+
+loadProviders();
+loadAgents();
+loadRules();
+pollEvents();
+setInterval(pollEvents, 3000);

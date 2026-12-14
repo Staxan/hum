@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,9 +18,10 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 try:  # обычная загрузка плагина — пакетом
-    from . import catalog, connector, favorites, rules, watcher
+    from . import catalog, connector, favorites, rules, watcher, providers, dashboard
     from .model_check import probe_model
 except ImportError:  # прямой импорт модуля: отладочный запуск и тесты
+    import providers, dashboard
     import catalog  # type: ignore
     import connector  # type: ignore
     import favorites  # type: ignore
@@ -58,23 +60,11 @@ _MIME_TYPES = {
 
 
 def api_key() -> str:
-    """Ключ UnoRouter: сперва переменная профиля, затем его config.yaml."""
-    key = os.environ.get("UNOROUTER_API_KEY", "").strip()
-    if key:
-        return key
+    """Состояние ключа определяется тем же маршрутом, что и проверка модели."""
     try:
-        from hermes_cli.config import read_user_config_raw
-        from hermes_constants import get_hermes_home
-
-        model = read_user_config_raw(Path(get_hermes_home()) / "config.yaml").get("model")
-        if isinstance(model, dict) and str(model.get("base_url", "")).rstrip("/") == catalog.API_BASE:
-            value = str(model.get("api_key") or "").strip()
-            if value and not value.startswith(("«", "${")):
-                return value
-    except Exception:
-        # Каталог публичный: ошибка чтения ключа не должна блокировать загрузку.
-        return ""
-    return ""
+        return providers.get_route('unorouter')['api_key']
+    except ValueError:
+        return ''
 
 
 def get_catalog(force: bool = False) -> Dict[str, Any]:
@@ -120,8 +110,87 @@ def invoke_get(path: str) -> tuple[int, Dict[str, Any]]:
     return 404, {"ok": False, "error": "Маршрут не найден"}
 
 
+def favorite_key(pid, model):
+    return model if pid == 'unorouter' else f'{pid}\x1f{model}'
+
+
+def public_provider(pid):
+    for provider in providers.list_public():
+        if provider['id'] == pid:
+            if not provider.get('enabled', True):
+                raise ValueError('Провайдер отключён')
+            return provider
+    raise ValueError('Неизвестный провайдер')
+
+
+def provider_catalog(pid, force=False):
+    if pid == 'unorouter':
+        return get_catalog(force=force)
+    return dashboard.catalog_for(public_provider(pid))
+
+
+def connect(profile_id, model_id, pid, restart=False, rule_id=None):
+    """Общий маршрут подключения из панели и инструментов Hermes."""
+    if not profile_id or not model_id or not pid or not isinstance(restart, bool):
+        raise ValueError('Укажите профиль, модель, провайдера и корректный режим перезапуска')
+    if pid != 'unorouter' and model_id not in public_provider(pid)['models']:
+        raise ValueError('Выберите модель из каталога провайдера')
+    if pid != 'unorouter' and (rule_id or any(
+            b['profile_id'] == profile_id and b.get('enabled') for b in rules.list_bindings())):
+        raise ValueError('Сначала отключите правило UnoRouter для этого агента')
+    ok, result = connector.apply_route(profile_id, model_id, pid, providers.get_route(pid))
+    if not ok:
+        return {"ok": False, **result}
+    restart_msg = ""
+    if restart:
+        restart_result = connector.restart_profile(profile_id, asynchronous=True)
+        if isinstance(restart_result, dict):
+            result["restarted"] = bool(restart_result.get("ok"))
+            result["restart_message"] = restart_result.get("error") or restart_result.get("message") or ""
+            result["restart_operation"] = restart_result
+        else:
+            result["restarted"] = bool(restart_result[0])
+            result["restart_message"] = restart_result[1]
+    return {"ok": True, **result}
+
+
+def agent_list(days):
+    index = providers.route_index()
+    agents = connector.list_profiles()
+    for agent in agents:
+        url = str(agent.pop('base_url', '') or '').rstrip('/')
+        pid = str(agent.get('provider') or '').removeprefix('custom:')
+        ref = agent.pop('route_ref', '')
+        if (url, ref) in index:
+            pid = index[url, ref]
+        elif url == catalog.API_BASE:
+            pid = 'unorouter'
+        elif urlparse(url).hostname == 'api.xingchiapi.com':
+            pid = 'xingchi'
+        agent['provider_id'] = pid
+        agent['running'] = connector.gateway_running(agent['id'])
+        agent.update(dashboard.usage(agent['home'], days))
+    return agents
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hum/0.2.1"
+    @property
+    def listener_port(self) -> int:
+        if not isinstance(self.server, ThreadingHTTPServer):
+            raise TypeError('hum требует ThreadingHTTPServer')
+        return self.server.server_port
+    server_version = "hum/1.1.0"
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        host = self.headers.get('Host', '').lower()
+        origin = self.headers.get('Origin')
+        if host not in {f'{name}:{self.listener_port}' for name in ('localhost', '127.0.0.1')} or (
+                origin and origin != 'http://' + host):
+            self.send_error(403)
+            return False
+        return True
 
     def log_message(self, format: str, *args: Any) -> None:  # тише в логах gateway
         pass
@@ -152,39 +221,55 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     # ── маршруты ──────────────────────────────────────────────────────────
-    def do_GET(self) -> None:  # noqa: N802 - имя задано базовым классом
+    def do_GET(self):
+        self._guard(self._get)
+
+    def do_POST(self):
+        self._guard(self._post)
+
+    def _guard(self, action):
+        try:
+            return action()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except ValueError as exc:
+            return self._send_json({'ok': False, 'error': str(exc)}, 400)
+        except Exception as exc:
+            logging.error('hum: ошибка обработки запроса %s', type(exc).__name__)
+            return self._send_json({'ok': False, 'error': 'Ошибка обработки запроса hum'}, 500)
+
+    def _get(self):
         parsed = urlparse(self.path)
         route = parsed.path
         query = parse_qs(parsed.query)
 
         if route in ("/", "/index.html"):
             return self._send_file("index.html")
-        if route in ("/style.css", "/app.js"):
+        if route.count("/") == 1 and route.endswith((".css", ".js")):
             return self._send_file(route.lstrip("/"))
         if route == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
             return
-        if route == "/api/catalog":
-            data = get_catalog(force=query.get("refresh", ["0"])[0] == "1")
-            favs = set(favorites.list_favorites())
-            models = data.get("models", [])
-            # Избранное помечаем на сервере — фронт просто сортирует строки.
-            for m in models:
-                m["favorite"] = m["id"] in favs
-            return self._send_json({
-                "models": models,
-                "sources": data.get("sources", {}),
-                "stale": data.get("stale", False),
-                "favorites": sorted(favs),
-            })
-        if route == "/api/agents":
-            agents = connector.list_profiles()
-            for a in agents:
-                a["running"] = connector.gateway_running(a["id"])
-            return self._send_json({"agents": agents})
-        if route == "/api/health":
-            return self._send_json({"ok": True, "port": PORT, "has_key": bool(api_key())})
+        if route == '/api/providers':
+            return self._send_json({'providers': providers.list_public()})
+        if route == '/api/catalog':
+            pid = query.get('provider', ['unorouter'])[0]
+            data = provider_catalog(pid, query.get('refresh', ['0'])[0] == '1')
+            favorites_set = set(favorites.list_favorites())
+            models = [dict(m, favorite=favorite_key(pid, m['id']) in favorites_set)
+                      for m in data.get('models', [])]
+            return self._send_json({'models': models, 'sources': data.get('sources', {}),
+                                    'stale': data.get('stale', False),
+                                    'favorites': [m['id'] for m in models if m['favorite']]})
+        if route == '/api/agents':
+            days = query.get('days', ['7'])[0]
+            if days not in ('1', '7', '30'):
+                raise ValueError('Выберите период 1, 7 или 30 дней')
+            return self._send_json({'agents': agent_list(int(days))})
+        if route == '/api/health':
+            return self._send_json({'ok': True, 'port': self.listener_port,
+                                    'version': '1.1.0', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
@@ -219,32 +304,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"ok": True, "items": rules.list_events(since)})
         self.send_error(404)
 
-    def do_POST(self) -> None:  # noqa: N802
-        parsed = urlparse(self.path)
-        route = parsed.path
-        length = int(self.headers.get("Content-Length") or 0)
+    def _post(self):
+        route = urlparse(self.path).path
+        if self.headers.get_content_type() != 'application/json':
+            return self._send_json({'error': 'Ожидается JSON'}, 415)
+        length = int(self.headers.get('Content-Length') or 0)
+        if not 0 <= length <= 1048576:
+            return self._send_json({'error': 'Слишком большой запрос'}, 413)
         try:
-            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
-        except Exception:
-            return self._send_json({"ok": False, "error": "Некорректный JSON"}, 400)
+            body = json.loads(self.rfile.read(length) or b'{}')
+        except ValueError:
+            raise ValueError('Некорректный JSON') from None
+        if not isinstance(body, dict):
+            raise ValueError('Ожидается объект JSON')
+        if route == '/api/providers/manage':
+            providers.manage(body.get('provider_id'), body.get('action'))
+            return self._send_json({'ok': True, 'providers': providers.list_public()})
+        if route == '/api/providers/models':
+            return self._send_json({'ok': True, 'models': providers.discover(body)})
+        if route == '/api/providers/test':
+            return self._send_json({'ok': True, 'ticket': providers.test_provider(body)})
+        if route == '/api/providers/save':
+            return self._send_json({'ok': True, 'provider': providers.save(body.get('ticket', ''))})
+        pid = str(body.get('provider', 'unorouter'))
+        if route in ('/api/connect', '/api/check', '/api/favorite'):
+            model = str(body.get('model') or '').strip()
+            if not model or (pid != 'unorouter' and model not in public_provider(pid)['models']):
+                raise ValueError('Выберите модель из каталога провайдера')
 
         if route == "/api/connect":
             model_id = str(body.get("model") or "").strip()
             profile_id = str(body.get("profile") or "").strip()
-            restart = bool(body.get("restart", True))
-            ok, result = connector.apply_model(profile_id, model_id)
-            if not ok:
-                return self._send_json({"ok": False, **result}, 400)
-            restart_msg = ""
-            if restart:
-                restart_result = connector.restart_profile(profile_id, asynchronous=True)
-                if isinstance(restart_result, dict):
-                    result["restarted"] = bool(restart_result.get("ok"))
-                    result["restart_message"] = restart_result.get("error") or restart_result.get("message") or ""
-                    result["restart_operation"] = restart_result
-                else:
-                    result["restarted"] = bool(restart_result[0])
-                    result["restart_message"] = restart_result[1]
+            restart = body.get("restart", True)
+            result = connect(profile_id, model_id, pid, restart, body.get('rule_id'))
+            if not result['ok']:
+                return self._send_json(result, 400)
             # Мастер передаёт правило: подключаем его к этому агенту. Само правило
             # универсальное и может быть применено к любому числу профилей.
             rule_id = body.get("rule_id")
@@ -258,12 +352,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/check":
             model_id = str(body.get("model") or "").strip()
-            ok, result = probe_model(api_key(), model_id)
+            if pid != 'unorouter':
+                result = providers.check(pid, model_id)
+                return self._send_json(result, 200 if result.get('ok') else 502)
+            ok, result = probe_model(providers.get_route(pid)['api_key'], model_id)
             return self._send_json(result, 200 if ok else 502)
 
         if route == "/api/favorite":
             model_id = str(body.get("model") or "").strip()
-            state = favorites.toggle(model_id)
+            state = favorites.toggle(favorite_key(pid, model_id))
             return self._send_json({"ok": True, "model": model_id, "favorite": state})
 
         # ── правила автопереключения ──────────────────────────────────

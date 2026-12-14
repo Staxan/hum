@@ -1,13 +1,12 @@
 name: hum
-version: 0.2.1
-description: "Веб-интерфейс каталога моделей UnoRouter: подключение модели к профилю Hermes и два режима правил по цене — переключение на другую модель или уведомление с профильной паузой."
+version: 1.1.0
+description: "Управление моделями и провайдерами Hermes, обзор агентов и правила UnoRouter."
 author: "Staxan"
 kind: backend
 platforms:
   - linux
   - macos
-requires_env:
-  - UNOROUTER_API_KEY
+requires_env: []
 python_dependencies: []
 provides_tools:
   - hum_models

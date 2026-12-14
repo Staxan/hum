@@ -3,28 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hum 0.2.1 — каталог моделей UnoRouter</title>
-<link rel="stylesheet" href="/style.css">
+<title>hum 1.1.0 — Агенты и провайдеры</title>
+<link rel="stylesheet" href="/style.css?v=1.1.0">
 </head>
 <body>
-<header class="top">
-  <div class="brand">
-    <span class="logo">hum</span>
-    <div>
-      <h1>Каталог моделей UnoRouter hum 0.2.1</h1>
-      <p class="sub" id="sub">Загрузка каталога…</p>
-    </div>
+<header class="shell line">
+  <strong>hum</strong><nav class="line" aria-label="Каталоги"></nav>
+  <small class="push">1.1.0</small>
+  <button id="add" class="btn primary">＋ Добавить провайдера</button>
+  <button id="btn-journal" class="btn">Журнал</button>
+  <button id="gear" class="btn" aria-label="Настройки" title="Настройки">⚙</button>
+</header>
+<dialog id="settings">
+  <div class="line"><h2>Настройки</h2><button class="icon push" aria-label="Закрыть">×</button></div>
+  <label class="field">Период статистики<select id="default-period"></select></label>
+  <label><input type="checkbox" id="sound"> Звук событий</label>
+  <label><input type="checkbox" id="system"> Системные уведомления</label>
+  <button id="btn-notify-permission" class="btn">Разрешить системные уведомления</button>
+  <button id="btn-notify-test" class="btn">Проверить уведомление</button>
+</dialog>
+<dialog id="wizard" aria-labelledby="wizard-title"></dialog>
+<section class="shell" id="overview">
+  <div class="line heading"><h1>Агенты</h1><span id="summary"></span>
+    <select class="push" aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option><option value="30">30 дней</option></select>
+    <button class="btn" id="dense">☷ Список</button><button class="btn" id="reload" title="Обновить обзор">↻</button>
   </div>
-  <div class="top-actions">
+  <div id="cards" class="grid">Загрузка…</div>
+  <p class="muted">По сессиям, начатым за период, по всем моделям агента. Прочерк означает отсутствие данных.</p>
+  <div class="line heading"><h2>Провайдеры</h2><span id="total"></span><small class="push">Кружок закрепляет вкладку · тяните за ⠿ для сортировки</small></div>
+  <div id="providers"></div>
+</section>
+<section id="catalog" hidden>
+  <div class="line catalog-head">
+    <div><h1 id="provider-title"></h1><p class="sub" id="sub"></p></div>
+    <select class="push" id="target" aria-label="Выбрать агента"></select>
     <button id="btn-refresh" class="btn">Обновить данные</button>
-    <button id="btn-notify-permission" class="btn">Разрешить системные уведомления</button>
-    <button id="btn-notify-test" class="btn">Проверить уведомление</button>
     <button id="btn-checkall" class="btn">Проверить все бесплатные</button>
     <button id="btn-rules" class="btn">Правила <span id="rules-badge" class="badge" hidden>0</span></button>
-    <button id="btn-journal" class="btn">Журнал</button>
   </div>
-</header>
-
 <section class="filters">
   <div class="f-row">
     <input id="q" type="search" placeholder="Поиск по модели или провайдеру…" autocomplete="off">
@@ -45,6 +61,7 @@
       <button class="chip active" data-val="all">Все</button>
       <button class="chip" data-val="free">Бесплатные</button>
       <button class="chip" data-val="paid">Платные</button>
+      <button class="chip" data-val="unknown">Нет цены</button>
     </div>
     <label class="inline">Контекст от
       <input id="ctx" type="number" placeholder="любой" min="0" step="128000"> токенов
@@ -104,11 +121,12 @@
   </table>
   <div id="empty" class="empty" hidden>Ничего не найдено</div>
 </main>
+</section>
 
 <div id="toast" class="toast" hidden></div>
 <div id="alerts" class="alerts"></div>
 <div id="modal-root"></div>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=1.1.0"></script>
 </body>
 </html>

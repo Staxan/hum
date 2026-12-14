@@ -1,4 +1,4 @@
-"""Плагин hum — веб-каталог моделей UnoRouter с подключением к профилям Hermes.
+"""Плагин hum — веб-каталог моделей провайдера с подключением к профилям Hermes.
 
 При загрузке (старт gateway) поднимает HTTP-сервис на 127.0.0.1:8780 и регистрирует
 инструменты, которыми агент может пользоваться: посмотреть каталог, подключить модель,
@@ -8,8 +8,7 @@
 from __future__ import annotations
 
 import json
-import os
-from typing import Any, Dict, List
+from typing import Any
 
 _SERVER = None
 
@@ -49,14 +48,14 @@ def _register_tools(ctx: Any) -> None:
     if not callable(register_tool):
         return
 
-    def hum_models(query: str = "", free_only: bool = False, limit: int = 40) -> str:
-        """Каталог моделей UnoRouter: цены, контекст, бесплатные.
+    def hum_models(query: str = "", free_only: bool = False, limit: int = 40, provider: str = "unorouter") -> str:
+        """Каталог моделей провайдера: цены, контекст, бесплатные.
 
         Аргументы: query — поиск по имени/вендору, free_only — только бесплатные,
         limit — сколько вернуть.
         """
-        from .server import get_catalog
-        models = get_catalog()["models"]
+        from .server import provider_catalog
+        models = provider_catalog(provider)["models"]
         if free_only:
             models = [m for m in models if m.get("is_free")]
         if query:
@@ -69,51 +68,43 @@ def _register_tools(ctx: Any) -> None:
         } for m in models[:max(1, limit)]]
         return json.dumps({"count": len(models), "models": rows}, ensure_ascii=False)
 
-    def hum_connect(model: str, profile: str = "hefest", restart: bool = True) -> str:
-        """Подключить модель к профилю агента: пишет config.yaml и перезапускает gateway."""
-        from .connector import apply_model, restart_profile
-        ok, result = apply_model(profile, model)
-        if not ok:
-            return json.dumps({"ok": False, **result}, ensure_ascii=False)
-        if restart:
-            restart_result = restart_profile(profile, asynchronous=True)
-            if isinstance(restart_result, dict):
-                result["restarted"] = bool(restart_result.get("ok"))
-                result["restart_message"] = restart_result.get("error") or restart_result.get("message") or ""
-                result["restart_operation"] = restart_result
-            else:
-                result["restarted"] = bool(restart_result[0])
-                result["restart_message"] = restart_result[1]
-        result["ok"] = True
-        return json.dumps(result, ensure_ascii=False)
+    def hum_connect(model: str, profile: str, provider: str, restart: bool = False) -> str:
+        from .server import connect
+        return json.dumps(connect(profile, model, provider, restart), ensure_ascii=False)
 
     def hum_status() -> str:
-        """Текущие агенты, их модели и состояние gateway."""
-        from .connector import gateway_running, list_profiles
-        agents: List[Dict[str, Any]] = []
-        for p in list_profiles():
-            agents.append({**p, "running": gateway_running(p["id"])})
-        return json.dumps({"agents": agents}, ensure_ascii=False)
+        from .server import agent_list, providers
+        return json.dumps({'agents': agent_list(1), 'providers': providers.list_public()}, ensure_ascii=False)
 
+    def invoke(fn, args):
+        try:
+            return fn(**(args or {}))
+        except ValueError as exc:
+            return json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False)
+
+    provider_field = {'type': 'string', 'description': 'ID провайдера из hum_status'}
     for name, fn, desc, schema in (
         ("hum_models", hum_models,
-         "Каталог моделей UnoRouter с ценами и контекстом.",
-         {"query": {"type": "string", "description": "Поиск по имени или вендору"},
+         "Каталог моделей провайдера с ценами и контекстом.",
+         {"provider": provider_field, "query": {"type": "string", "description": "Поиск по имени или вендору"},
           "free_only": {"type": "boolean", "description": "Только бесплатные"},
           "limit": {"type": "integer", "description": "Сколько моделей вернуть"}}),
         ("hum_connect", hum_connect,
          "Подключить модель к профилю агента Hermes.",
-         {"model": {"type": "string", "description": "id модели, например gpt-4o-mini:free"},
-          "profile": {"type": "string", "description": "id профиля: hefest, mira, tim, nika-redaktor, default"},
-          "restart": {"type": "boolean", "description": "Перезапустить gateway (по умолчанию да)"}}),
+         {"provider": provider_field, "model": {"type": "string", "description": "id модели, например gpt-4o-mini:free"},
+          "profile": {"type": "string", "description": "ID профиля из hum_status"},
+          "restart": {"type": "boolean", "description": "Перезапустить gateway (по умолчанию нет)"}}),
         ("hum_status", hum_status, "Модели и состояние gateway всех профилей агентов.", {}),
     ):
         try:
             register_tool(
                 name=name,
                 toolset="hum",
-                schema={"name": name, "description": desc, "parameters": schema},
-                handler=lambda args, _fn=fn: json.dumps(_fn(**(args or {})), ensure_ascii=False),
+                schema={"name": name, "description": desc, "parameters": {
+                    "type": "object", "properties": schema, "additionalProperties": False,
+                    "required": ["profile", "model", "provider"] if name == "hum_connect" else [],
+                }},
+                handler=lambda args, _fn=fn: invoke(_fn, args),
                 check_fn=lambda: True,
             )
         except Exception as exc:
