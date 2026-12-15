@@ -27,6 +27,7 @@ class ProviderUI(unittest.TestCase):
         self.page = browser.new_page(viewport={'width': 390, 'height': 844})
         self.page.set_default_timeout(1800)
         self.errors, self.providers, self.calls = [], [], []
+        self.items = []
         self.page.on('pageerror', self.errors.append)
         self.page.route('**/*', self.route)
 
@@ -36,8 +37,18 @@ class ProviderUI(unittest.TestCase):
             return route.fulfill(path=WEB / (path.strip('/') or 'index.html'))
         body = route.request.post_data_json
         self.calls.append((path, body))
-        result: dict = dict(ok=True, providers=self.providers, agents=[dict(id='agent')],
+        result: dict = dict(ok=True, providers=self.providers, agents=[dict(id='agent'), dict(id='beta')],
                       events=[], rules=[], models=[], favorites=[])
+        if path.startswith('/api/proxy/'):
+            result = dict(ok=True, type='http', host='proxy.test', port=8080, has_auth=True)
+            if path.endswith('/check'):
+                result = dict(ok=True, ip='192.0.2.1')
+        if path == '/api/migration/scan':
+            result['items'] = self.items if body['profile'] == 'beta' else []
+        if path == '/api/migration/apply':
+            self.items = []
+        if path == '/api/catalog':
+            result['models'] = [dict(id='m1', is_free=True)]
         if path == '/api/providers/manage':
             if body['action'] == 'enable':
                 self.providers[0]['in_use'] = False  # Agent switched before next refresh.
@@ -49,9 +60,8 @@ class ProviderUI(unittest.TestCase):
             result['models'] = ['m1', 'm2']
         if path == '/api/providers/test':
             self.tested = body
-            result['ticket'] = 'checked'
         if path == '/api/providers/save':
-            result['provider'] = self.provider(models=self.tested['models'])
+            result['provider'] = self.provider(models=body.get('models'))
             self.providers[:] = [result['provider']]
         route.fulfill(json=result)
 
@@ -68,17 +78,104 @@ class ProviderUI(unittest.TestCase):
         self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
         return self.page
 
+    def choose_agent(self, page):
+        self.assertFalse(page.is_visible('#key'))
+        page.select_option('#profile', 'beta')
+        page.click('#next')
+
     def test_first_run(self):
         p = self.start()
-        self.assertIn('1.1.1', p.title())
+        self.assertIn('1.1.2', p.title())
         self.assertIn('Подключений пока нет', p.inner_text('body'))
         self.assertTrue(p.is_disabled('.card'))
         p.click('#providers button')
+        self.choose_agent(p)
         for name, url, mode in [('UnoRouter', 'https://api.unorouter.com/v1', 'chat_completions'),
                                 ('Xingchi', 'https://api.xingchiapi.com/v1', 'codex_responses')]:
             p.select_option('#preset', label=name)
             self.assertEqual([p.input_value('#' + k) for k in ('nm', 'url', 'mode')], [name, url, mode])
         self.assertNotIn('/api/catalog', dict(self.calls))
+
+    def test_proxy(self):
+        p = self.start()
+        p.click('[data-settings=beta]')
+        p.wait_for_selector('#proxy-type:enabled')
+        self.assertEqual(dict(self.calls)['/api/proxy/read'], {'profile': 'beta'})
+        self.assertEqual(p.input_value('#proxy-host'), 'proxy.test')
+        self.assertEqual(p.input_value('#proxy-user'), '')
+        self.assertEqual(p.input_value('#proxy-password'), '')
+        self.assertEqual(p.eval_on_selector_all('#proxy-type option', 'a=>a.map(x=>x.value)'),
+                         ['direct', 'http', 'https', 'socks5'])
+        p.select_option('#proxy-type', 'socks5')
+        p.fill('#proxy-user', 'fixture-user')
+        p.fill('#proxy-password', 'fixture-password')
+        p.click('#proxy-check')
+        p.get_by_text('192.0.2.1', exact=False).wait_for()
+        p.click('#proxy-save')
+        p.wait_for_function("document.querySelector('#proxy-password').value === ''")
+        self.assertEqual(p.input_value('#proxy-user'), '')
+        for action in ('check', 'save'):
+            self.assertEqual(dict(self.calls)['/api/proxy/' + action], dict(
+                profile='beta', type='socks5', host='proxy.test', port=8080,
+                username='fixture-user', password='fixture-password', clear_auth=False))
+        p.check('#proxy-clear')
+        with p.expect_request('**/api/proxy/save') as request:
+            p.click('#proxy-save')
+        self.assertTrue((request.value.post_data_json or {})['clear_auth'])
+        p.select_option('#proxy-type', 'direct')
+        self.assertFalse(p.is_visible('#proxy-user'))
+        self.assertTrue(p.eval_on_selector('#agent-settings', 'e=>e.scrollWidth<=e.clientWidth'))
+        p.keyboard.press('Escape')
+        self.assertNotIn('fixture-', p.evaluate('JSON.stringify([localStorage, sessionStorage])'))
+        self.assertFalse(self.errors)
+
+    def test_migration(self):
+        self.items = [dict(id=s, label='Secret <' + s + '>', status=s, can_migrate=s == 'inline')
+                      for s in ('inline', 'missing', 'conflict', 'legacy', 'env')]
+        p = self.start()
+        p.wait_for_selector('#migration-notice')
+        self.assertIn('beta', p.inner_text('#migration-notice'))
+        p.click('#migration-notice button')
+        p.wait_for_selector('#agent-settings #migrations button')
+        self.assertIn('Secret <conflict>', p.inner_text('#migrations'))
+        self.assertEqual(p.locator('#migrations button').count(), 1)
+        p.once('dialog', lambda d: d.dismiss())
+        p.click('#migrations button')
+        self.assertNotIn('/api/migration/apply', dict(self.calls))
+        p.once('dialog', lambda d: d.accept())
+        p.click('#migrations button')
+        p.get_by_text('Секрет перенесён', exact=False).wait_for()
+        self.assertEqual(dict(self.calls)['/api/migration/apply'], dict(profile='beta', item_id='inline'))
+        self.items = [dict(id='new', label='Another', status='legacy', can_migrate=True)]
+        p.reload(wait_until='networkidle')
+        self.assertFalse(p.is_visible('#migration-notice'))
+        self.assertFalse(self.errors)
+
+    def test_catalog_profile(self):
+        p = self.start(self.provider())
+        p.click('.card[data-target=beta]')
+        with p.expect_request('**/api/check') as single:
+            p.click('[data-check=m1]')
+        self.assertEqual((single.value.post_data_json or {}).get('profile'), 'beta')
+        p.select_option('#target', 'agent')
+        p.once('dialog', lambda d: d.accept())
+        with p.expect_request('**/api/check') as batch:
+            p.click('#btn-checkall')
+        self.assertEqual((batch.value.post_data_json or {}).get('profile'), 'agent')
+        self.assertFalse(self.errors)
+
+    def test_leave_page(self):
+        p = self.start()
+        p.click('#add')
+        self.choose_agent(p)
+        p.fill('#key', 'fixture-key')
+        p.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        self.assertFalse(p.locator('#key').count())
+        p.click('[data-settings=beta]')
+        p.fill('#proxy-password', 'fixture-password')
+        p.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        self.assertFalse(p.locator('#proxy-password').count())
+        self.assertFalse(self.errors)
 
     def test_manage(self):
         p = self.start(self.provider(in_use=True))
@@ -100,6 +197,7 @@ class ProviderUI(unittest.TestCase):
     def test_edit(self):
         p = self.start(self.provider(in_use=True))
         p.click('[data-action=edit]')
+        self.choose_agent(p)
         self.assertIn('используется', p.inner_text('#wizard'))
         self.assertEqual(p.input_value('#key'), '')
         for _ in range(3):
@@ -107,18 +205,22 @@ class ProviderUI(unittest.TestCase):
         p.wait_for_selector('#confirmation')
         for action in ('models', 'test'):
             payload = dict(self.calls)['/api/providers/' + action]
+            self.assertEqual(payload['profile'], 'beta')
+            self.assertIs(payload['model_only'], False)
             self.assertEqual(payload['edit_id'], 'unorouter')
             self.assertEqual(payload['api_key'], '')
         self.assertNotIn('/api/providers/save', dict(self.calls))
         p.click('#next')
         p.wait_for_selector('#catalog')
-        self.assertEqual(dict(self.calls)['/api/providers/save'], {'ticket': 'checked'})
+        self.assertEqual(dict(self.calls)['/api/providers/save'], self.tested)
         self.assertEqual(p.locator('nav [data-page=unorouter]').count(), 1)
         self.assertFalse(self.errors)
 
     def test_replace_key_manual(self):
         p = self.start(self.provider(source='manual'))
         p.click('[data-action=edit]')
+        self.choose_agent(p)
+        p.check('#model-only')
         p.fill('#url', 'https://example.org/v1')
         p.click('#next')
         self.assertIn('новый ключ', p.inner_text('#err'))
@@ -131,6 +233,13 @@ class ProviderUI(unittest.TestCase):
         p.wait_for_selector('#confirmation')
         self.assertEqual(self.tested['api_key'], 'fixture-replacement')
         self.assertEqual(self.tested['models'], ['m2'])
+        self.assertIs(self.tested['model_only'], True)
+        self.assertEqual(self.tested['test_model'], 'm2')
+        p.click('#next')
+        p.wait_for_selector('#catalog')
+        self.assertEqual(dict(self.calls)['/api/providers/save'], self.tested)
+        self.assertFalse(p.locator('#key').count())
+        self.assertNotIn('fixture-replacement', p.evaluate('JSON.stringify([localStorage,sessionStorage])'))
         self.assertNotIn('/api/providers/models', dict(self.calls))
 
     def test_imported_without_key(self):
@@ -143,6 +252,7 @@ class ProviderUI(unittest.TestCase):
         self.page.set_viewport_size({'width': 1240, 'height': 850})
         p = self.start()
         p.click('#add')
+        self.choose_agent(p)
         p.select_option('#preset', label='UnoRouter')
         p.fill('#key', 'fixture-value')
         for _ in range(3):

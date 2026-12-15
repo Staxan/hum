@@ -2,22 +2,25 @@
 from __future__ import annotations
 
 import hashlib
-import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
-import threading
-import time
+import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+from dotenv import dotenv_values
+
 if __package__:
-    from . import connector
+    from . import agent_proxy, connector, profile_store
 else:
+    import agent_proxy
     import connector
+    import profile_store
 
 
 _BUILTINS = {
@@ -25,8 +28,7 @@ _BUILTINS = {
     'xingchi': ('Xingchi', 'https://api.xingchiapi.com/v1', 'codex_responses'),
 }
 _MODES = ('chat_completions', 'codex_responses')
-_LOCK = threading.Lock()
-_TICKETS = {}
+_LOCK = profile_store.lock
 
 
 def _config(path):
@@ -48,30 +50,34 @@ def _profile_key(entry, env):
     ref = re.fullmatch(r'\$\{(?:env:)?([A-Za-z_]\w*)\}', key.strip())
     name = ref[1] if ref else entry.get('key_env') or entry.get('api_key_env')
     if (ref or not key.strip()) and isinstance(name, str):
-        key = env.get(name, os.environ.get(name, '')) or ''
+        key = env.get(name) or ''
     key = key.strip()
     return key if key.isascii() and key.isprintable() and ' ' not in key and '${' not in key else ''
 
 
-def _profiles():
-    from dotenv import dotenv_values
+def _homes(profile=None):
     root = connector.hermes_home()
-    for pid, (_, url, _) in _BUILTINS.items():
-        entry = dict(base_url=url, key_env=pid.upper() + '_API_KEY')
-        key = _profile_key(entry, {})
-        if key:
-            yield entry, False, key, 'environment'
-    for path in [root / 'config.yaml', *sorted(root.glob('profiles/*/config.yaml'))]:
-        if path.is_symlink() or path.parent.is_symlink():
+    names = [profile] if profile is not None else ['default', *(
+        path.name for path in sorted((root / 'profiles').glob('*')) if path.name != 'default')]
+    for name in names:
+        try:
+            home = profile_store.home(name)
+            yield name, home, _env(home)
+        except (ValueError, OSError):
             continue
-        config = _config(path)
+
+
+def _profiles(saved, profile=None, secrets_seen=None):
+    for origin, home, env in _homes(profile):
+        for row in saved:
+            if secrets_seen is not None:
+                for ref in _refs(row):
+                    if env.get(ref):
+                        row['has_key'] = True
+                        secrets_seen.add(env[ref])
+        config = _config(home / 'config.yaml')
         if not isinstance(config, dict):
             continue
-        env_path = path.with_name('.env')
-        try:
-            env = {} if env_path.is_symlink() else dotenv_values(env_path, interpolate=False)
-        except (OSError, UnicodeError):
-            env = {}
         model = config.get('model')
         model = model if isinstance(model, dict) else {}
         selected = str(model.get('provider', '')).removeprefix('custom:')
@@ -93,22 +99,24 @@ def _profiles():
                         model = {**entry, **model}
                 named.append(entry)
         for i, entry in enumerate([model, *named]):
-            yield entry, i == 0, _profile_key(entry, env), str(path.relative_to(root))
+            yield entry, i == 0, _profile_key(entry, env), origin
 
 
-def _detected(saved):
+def _detected(saved, profile=None, secrets_seen=None):
     rows: dict[str, dict] = {}
     row: dict
     known = {url: (pid, name, mode) for pid, (name, url, mode) in _BUILTINS.items()}
-    for entry, active, key, origin in _profiles():
+    for entry, active, key, origin in _profiles(saved, profile, secrets_seen):
+        if key and secrets_seen is not None:
+            secrets_seen.add(key)
         if not isinstance(entry, dict):
             continue
         url = connector._safe_url(entry.get('base_url') or entry.get('api')).rstrip('/')
         ref = entry.get('key_env') or ''
         alias = str(entry.get('provider', '')).removeprefix('custom:hum-')
-        linked = [r for r in saved if r['id'] == alias or ref == connector.route_ref(r['id'], url)]
+        linked = [r for r in saved if r['id'] == alias or ref in _refs(r, url)]
         if not linked and url and not ref:
-            linked = [r for r in saved if r['base_url'] == url and (not key or key == r['api_key'])]
+            linked = [r for r in saved if r['base_url'] == url]
         if linked:
             if active:
                 for linked_row in linked:
@@ -120,7 +128,7 @@ def _detected(saved):
                        and str(entry.get('name', '')).startswith('hum-custom-')):
             continue
         pid, name, default = known.get(url, (
-            'profile-' + hashlib.sha256(url.encode()).hexdigest()[:20],
+            'profile-' + hashlib.sha256(f'{origin}:{url}:{entry.get("api_mode", "")}'.encode()).hexdigest()[:20],
             entry.get('name') or urlsplit(url).hostname, 'chat_completions'))
         mode = entry.get('api_mode') or entry.get('transport') or default
         if mode not in _MODES:
@@ -130,7 +138,8 @@ def _detected(saved):
         if not isinstance(name, str) or (key and key in name):
             name = urlsplit(url).hostname
         matches = [r for r in rows.values() if r['base_url'] == url and r['api_mode'] == mode
-                   and (not key or not r['api_key'] or key == r['api_key'])]
+                   and (r['origin'] == origin or pid in _BUILTINS)
+                   and (pid in _BUILTINS or not key or not r.get('api_key') or key == r['api_key'])]
         if matches:
             row = matches[0]
         else:
@@ -138,10 +147,13 @@ def _detected(saved):
                 identity = f'{origin}:{entry.get("name")}:{mode}:{url}'
                 pid = 'profile-' + hashlib.sha256(identity.encode()).hexdigest()[:20]
             row = rows[pid] = dict(id=pid, name=name, source='profiles', models=[],
-                                   base_url=url, api_mode=mode, api_key='', in_use=False)
+                                   base_url=url, api_mode=mode, api_key='', in_use=False, origin=origin)
         row['in_use'] |= active
         if key:
             row['api_key'] = key
+            token = entry.get('api_key') or ''
+            match = re.fullmatch(r'\$\{(?:env:)?([A-Za-z_]\w*)\}', token.strip())
+            row['key_env'] = match[1] if match else ref or entry.get('api_key_env') or connector.route_ref(pid, url)
         models = entry.get('models')
         ids = list(models) if isinstance(models, (list, dict)) else []
         for mid in [entry.get('default'), entry.get('model'), entry.get('default_model'), *ids]:
@@ -165,7 +177,7 @@ def _saved():
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get('models'), list):
                 raise ValueError
-            if not all(isinstance(row.get(k), str) for k in ('id', 'name', 'source', 'base_url', 'api_key', 'api_mode')):
+            if not all(isinstance(row.get(k), str) for k in ('id', 'name', 'source', 'base_url', 'api_mode')):
                 raise ValueError
             if row['id'] in _BUILTINS and (row['base_url'], row['api_mode']) != _BUILTINS[row['id']][1:]:
                 raise ValueError
@@ -179,7 +191,7 @@ def _saved():
 
 
 def _public(row, keys=()):
-    key = row['api_key']
+    key = row.get('api_key')
     keys = keys or ([key] if key else [])
     public = {k: row[k] for k in ('id', 'name', 'source', 'base_url', 'api_mode')}
     for field in ('base_url', 'name'):
@@ -187,17 +199,18 @@ def _public(row, keys=()):
             public[field] = ''
     return dict(public, models=[m for m in row['models'] if not any(secret in m for secret in keys)],
                 enabled=row.get('enabled', True), editable=row['source'] != 'profiles',
-                in_use=row.get('in_use', False), has_key=bool(key))
+                in_use=row.get('in_use', False), has_key=bool(key or row.get('has_key')))
 
 
-def _rows():
+def _rows(secrets_seen=None):
     saved = _saved()
-    return [*_detected(saved), *saved]
+    return [*_detected(saved, secrets_seen=secrets_seen), *saved]
 
 
 def list_public() -> list[dict]:
-    rows = _rows()
-    keys = {r['api_key'] for r in rows if r['api_key']}
+    keys = set()
+    rows = _rows(keys)
+    keys.update(r['api_key'] for r in rows if r.get('api_key'))
     return [_public(row, keys) for row in rows]
 
 
@@ -206,7 +219,8 @@ def route_index():
     index = {}
     for row in _rows():
         url, pid = row['base_url'], row['id']
-        index[url, connector.route_ref(pid, url)] = pid
+        for ref in _refs(row):
+            index[url, ref] = pid
         for ref in row.get('_refs', []):
             index[ref] = pid
         if row.get('in_use'):
@@ -214,11 +228,41 @@ def route_index():
     return index
 
 
-def get_route(provider_id) -> dict:
-    row = next((r for r in _rows() if r['id'] == provider_id), None)
-    if not row or not row['api_key'] or not row.get('enabled', True):
-        raise ValueError('Провайдер отключён, не найден или не задан ключ API.')
-    return {k: row[k] for k in ('base_url', 'api_key', 'api_mode')}
+def _env(home):
+    return dotenv_values(home / '.env', interpolate=False)
+
+
+def _refs(row, url=None):
+    url = url or row['base_url']
+    yield connector.route_ref(row['id'], url)
+    for model in row['models']:
+        yield connector.route_ref(row['id'], url + '#' + model)
+
+
+def _credential(row, home, model=''):
+    env = _env(home)
+    url = row['base_url']
+    ref = connector.route_ref(row['id'], url)
+    if model:
+        specific = connector.route_ref(row['id'], url + '#' + model)
+        if specific in env:
+            ref = specific
+    return ref, _profile_key(dict(key_env=ref), env)
+
+
+def get_route(provider_id, profile='default', model='') -> dict:
+    home = profile_store.home(profile)
+    rows = _saved()
+    row = next((r for r in rows if r['id'] == provider_id), None)
+    if row is None:
+        for detected in _detected(rows, profile):
+            if detected['id'] == provider_id and detected['api_key']:
+                return {k: detected[k] for k in ('base_url', 'api_mode', 'api_key', 'key_env')}
+    if row and row.get('enabled', True):
+        ref, key = _credential(row, home, model)
+        if key:
+            return dict(base_url=row['base_url'], api_mode=row['api_mode'], api_key=key, key_env=ref)
+    raise ValueError('Провайдер отключён, не найден или не задан ключ API.')
 
 
 def _field(value, limit=512):
@@ -267,29 +311,45 @@ def _endpoint(url):
         raise ValueError('Нужен доступный публичный адрес HTTPS без параметров и логина.') from None
 
 
-def _request(route, suffix, payload=None):
-    parts, ip = _endpoint(route['base_url'])
-    headers = {'Authorization': 'Bearer ' + route['api_key'], 'Accept': 'application/json'}
-    data = None
-    if payload is not None:
-        headers['Content-Type'] = 'application/json'
-        data = json.dumps(payload).encode()
-    # Сохраняем имя для TLS и Host, подключаемся только к проверенному IP.
-    conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=45)
-    def connect_ip(target, *args, **kwargs):
-        return socket.create_connection((str(ip), target[1]), *args, **kwargs)
+def _proxy_tls(host):
+    # В туннеле CONNECT httpcore подставляет IP вместо имени из расширения SNI.
+    # Контекст относится только к целевому серверу, проверка сертификата обязательна.
+    class ProviderTLS(ssl.SSLContext):
+        def wrap_socket(self, *args, **kwargs):
+            kwargs['server_hostname'] = host
+            return super().wrap_socket(*args, **kwargs)
 
-    setattr(conn, '_create_connection', connect_ip)
+        def wrap_bio(self, *args, **kwargs):
+            kwargs['server_hostname'] = host
+            return super().wrap_bio(*args, **kwargs)
+
+    context = ProviderTLS(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
+    return context
+
+
+def _request(route, suffix, payload=None, profile='default'):
+    parts, ip = _endpoint(route['base_url'])
+    headers = {'Authorization': 'Bearer ' + route['api_key'], 'Accept': 'application/json',
+               'Host': parts.netloc, 'Accept-Encoding': 'identity'}
+    proxy = agent_proxy.proxy_url(profile)
+    raw = bytearray()
     try:
-        conn.request('POST' if data else 'GET', parts.path + suffix, body=data, headers=headers)
-        response = conn.getresponse()
-        if not 200 <= response.status < 300:
-            raise ValueError(f'Провайдер отклонил запрос (HTTP {response.status}).')
-        raw = response.read(4194305)
-    except (OSError, http.client.HTTPException):
+        target = httpx.URL(route['base_url'] + suffix).copy_with(host=ip)
+        with httpx.Client(proxy=proxy, trust_env=False, follow_redirects=False, timeout=45,
+                          verify=_proxy_tls(parts.hostname) if proxy else True) as client:
+            with client.stream('POST' if payload else 'GET', target, headers=headers, json=payload,
+                               extensions={'sni_hostname': parts.hostname}) as response:
+                status = response.status_code
+                if 200 <= status < 300:
+                    for chunk in response.iter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > 4194304:
+                            break
+    except (OSError, httpx.HTTPError, httpx.InvalidURL, ValueError, ImportError):
         raise ValueError('Не удалось связаться с провайдером.') from None
-    finally:
-        conn.close()
+    if not 200 <= status < 300:
+        raise ValueError(f'Провайдер отклонил запрос (HTTP {status}).')
     try:
         if len(raw) <= 4194304:
             result = json.loads(raw)
@@ -303,28 +363,34 @@ def _request(route, suffix, payload=None):
 def _draft(body):
     if not isinstance(body, dict):
         raise ValueError('Проверьте поля провайдера.')
+    home = profile_store.home(body.get('profile', ''))
+    if not isinstance(body.get('model_only', False), bool):
+        raise ValueError('Проверьте область действия ключа.')
+    previous = ''
     pid = body.get('edit_id')
     old = None
     if pid not in (None, ''):
         old = next((r for r in _saved() if r['id'] == pid), None)
         if old is None:
             raise ValueError('Подключение недоступно для редактирования.')
-        body = {**old, **body}
+        model = body.get('test_model') or body.get('model', '')
+        _, previous = _credential(old, home, _field(model) if model and body.get('model_only') else '')
+        body = {**old, 'api_key': previous, **body}
         if isinstance(body.get('api_key'), str) and not body['api_key'].strip():
-            body['api_key'] = old['api_key']
+            body['api_key'] = previous
     route = _route(body)
     if old and old['id'] in _BUILTINS and (route['base_url'], route['api_mode']) != _BUILTINS[old['id']][1:]:
         raise ValueError('Для другого адреса или протокола добавьте отдельное подключение.')
-    if old and route['base_url'] != old['base_url'] and route['api_key'] == old['api_key']:
+    if old and route['base_url'] != old['base_url'] and route['api_key'] == previous:
         raise ValueError('При изменении адреса укажите новый ключ API.')
     if route['api_key'] in route['base_url']:
         raise ValueError('Проверьте адрес провайдера.')
-    return route, old
+    return route, old, previous
 
 
 def discover(body) -> list[str]:
-    route, _ = _draft(body)
-    data = _request(route, '/models').get('data')
+    route, _, _ = _draft(body)
+    data = _request(route, '/models', profile=body['profile']).get('data')
     if isinstance(data, list):
         models = dict.fromkeys(item['id'].strip() for item in data if isinstance(item, dict)
                                and isinstance(item.get('id'), str) and item['id'].strip()
@@ -334,20 +400,21 @@ def discover(body) -> list[str]:
     raise ValueError('Нет доступных моделей. Укажите модель вручную.')
 
 
-def _probe(route, model):
+def _probe(route, model, profile='default'):
+    profile = route.get('profile', profile)
     prompt = 'Ответь одним словом: ОК.'
     if route['api_key'] in model:
         raise ValueError('Проверьте идентификатор модели.')
     if route['api_mode'] == 'chat_completions':
         data = _request(route, '/chat/completions', dict(
-            model=model, messages=[dict(role='user', content=prompt)], max_tokens=64, stream=False))
+            model=model, messages=[dict(role='user', content=prompt)], max_tokens=64, stream=False), profile)
         try:
             text = data['choices'][0]['message']['content']
         except (KeyError, IndexError, TypeError):
             text = None
     else:
         data = _request(route, '/responses', dict(
-            model=model, input=prompt, max_output_tokens=64, stream=False, store=False))
+            model=model, input=prompt, max_output_tokens=64, stream=False, store=False), profile)
         text = data.get('output_text')
         if not text and isinstance(data.get('output'), list):
             text = ''.join(part['text'] for item in data['output']
@@ -360,14 +427,15 @@ def _probe(route, model):
     return dict(ok=True, model=model, prompt=prompt, reply=text[:400], reply_chars=len(text))
 
 
-def check(provider_id, model_id) -> dict:
-    return _probe(_route(get_route(provider_id)), _field(model_id))
+def check(pid, model, profile='default') -> dict:
+    model = _field(model)
+    return _probe(_route(get_route(pid, profile, model)), model, profile)
 
 
-def test_provider(body) -> str:
-    route, old_row = _draft(body)
+def _verified(body):
+    route, old_row, previous = _draft(body)
     name = _field(body.get('name'), 128)
-    model = _field(body.get('model'))
+    model = _field(body.get('test_model') or body.get('model'))
     models = body.get('models', [])
     manual = body.get('manual', False)
     if not isinstance(models, list) or not isinstance(manual, bool):
@@ -377,24 +445,32 @@ def test_provider(body) -> str:
         ids.append(model)
     keys = [route['api_key']]
     if old_row:
-        keys.append(old_row['api_key'])
+        keys.append(previous)
     if model not in ids or any(key and key in s for key in keys for s in [name, route['base_url'], *ids]):
         raise ValueError('Проверьте название провайдера и выбранную модель.')
-    _probe(route, model)
-    row = dict(route, name=name, models=ids, source='manual' if manual else 'api',
+    _probe(route, model, body['profile'])
+    row: dict = dict(base_url=route['base_url'], api_mode=route['api_mode'], name=name,
+               models=ids, source='manual' if manual else 'api',
                id=old_row['id'] if old_row else 'custom-' + secrets.token_hex(12),
                enabled=old_row.get('enabled', True) if old_row else True)
-    ticket = secrets.token_urlsafe(32)
-    with _LOCK:
-        now = time.monotonic()
-        for old, (expiry, _, _) in list(_TICKETS.items()):
-            if expiry <= now:
-                del _TICKETS[old]
-        _TICKETS[ticket] = (now + 600, row, old_row)
-    return ticket
+    return row, old_row, route['api_key'], model
+
+
+def test_provider(body) -> None:
+    _verified(body)
+
+
+def _editable_rows():
+    rows = _saved()
+    if any(row.get('api_key') for row in rows):
+        raise ValueError('Сначала перенесите ключи из старого каталога в профили.')
+    return rows
 
 
 def _write(rows):
+    _editable_rows()
+    fields = ('id', 'name', 'source', 'base_url', 'api_mode', 'models', 'enabled')
+    rows = [{k: row[k] for k in fields if k in row} for row in rows]
     path = _path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name != 'nt':
@@ -406,7 +482,7 @@ def manage(provider_id, action) -> dict:
     if action not in ('enable', 'disable', 'delete'):
         raise ValueError('Неизвестное действие.')
     with _LOCK:
-        rows = _saved()
+        rows = _editable_rows()
         row = next((r for r in rows if r['id'] == provider_id), None)
         if not row:
             raise ValueError('Подключение недоступно для изменения.')
@@ -428,13 +504,11 @@ def _persist(rows):
         raise ValueError('Не удалось сохранить провайдера.') from None
 
 
-def save(ticket) -> dict:
+def save(body) -> dict:
+    _editable_rows()
+    row, old, key, model = _verified(body)
     with _LOCK:
-        pending = _TICKETS.pop(ticket, None) if isinstance(ticket, str) else None
-        if not pending or pending[0] <= time.monotonic():
-            raise ValueError('Проверка отсутствует или устарела. Повторите её.')
-        _, row, old = pending
-        rows = _saved()
+        rows = _editable_rows()
         if old is None:
             # Только первое подключение к точному адресу получает специальный каталог.
             reserved = {r['id'] for r in list_public()}
@@ -447,7 +521,19 @@ def save(ticket) -> dict:
             rows[rows.index(old)] = row
         else:
             raise ValueError('Подключение изменилось. Повторите проверку.')
-        _persist(rows)
+        home = profile_store.home(body['profile'])
+        suffix = '#' + model if body.get('model_only') else ''
+        ref = connector.route_ref(row['id'], row['base_url'] + suffix)
+        before = _env(home).get(ref)
+        try:
+            profile_store.update_env(home, {ref: key})
+            try:
+                _persist(rows)
+            except ValueError:
+                profile_store.update_env(home, {ref: before})
+                raise
+        except OSError:
+            raise ValueError('Не удалось сохранить ключ провайдера.') from None
         return next(r for r in list_public() if r['id'] == row['id'])
 
 

@@ -30,7 +30,7 @@ sys.path.insert(0, sys.argv[1])
 import hum
 ctx = Mock()
 from hum import server
-with patch.object(server.watcher, '_loop'):
+with patch.object(server.watcher, '_loop'), patch('hum.agent_proxy.install_runtime', return_value=lambda: None):
     hum.register(ctx)
     assert ctx.register_tool.call_count == 3 and ctx.register_hook.call_count == 1
     assert hum.server.start() is None

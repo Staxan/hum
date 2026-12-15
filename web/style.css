@@ -294,6 +294,21 @@ dialog textarea { font:inherit; background:var(--panel-2); border:1px solid var(
 .provider .actions { margin-left:auto; gap:6px; }
 .provider [data-action="delete"] { color:var(--red); }
 .card:disabled { cursor:default; }
+.agent { position:relative; min-width:0; }
+.agent .card { width:100%; height:100%; overflow-wrap:anywhere; }
+.agent .card .line { padding-right:32px; }
+.agent .icon { position:absolute; top:18px; right:12px; width:34px; height:34px; }
+.dense .agent .icon { top:10px; }
+@media(min-width:871px) {
+  .dense .agent .card { padding-right:54px; }
+  .dense .agent .card .line { padding-right:0; }
+}
+#agent-settings fieldset { padding:0; margin:16px 0; border:0; min-width:0; }
+#migration-notice { margin-bottom:14px; color:var(--blue); }
+#migrations .line { margin-top:10px; border-top:1px solid var(--line); padding-top:10px; }
+#migrations .btn { margin-top:0; }
+#agent-settings legend { padding:0; font-weight:bold; }
+#agent-settings .field input { min-width:0; }
 @media(max-width:590px) {
   .provider .grow { flex-basis:55%; padding-inline:4px; }
   .provider .actions { flex:1 0 100%; justify-content:flex-end; }

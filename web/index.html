@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hum 1.1.1 — Агенты и провайдеры</title>
-<link rel="stylesheet" href="/style.css?v=1.1.1">
+<title>hum 1.1.2 — Агенты и провайдеры</title>
+<link rel="stylesheet" href="/style.css?v=1.1.2">
 </head>
 <body>
 <header class="shell line">
   <strong>hum</strong><nav class="line" aria-label="Каталоги"></nav>
-  <small class="push">1.1.1</small>
+  <small class="push">1.1.2</small>
   <button id="add" class="btn primary">＋ Добавить провайдера</button>
   <button id="btn-journal" class="btn">Журнал</button>
   <button id="gear" class="btn" aria-label="Настройки" title="Настройки">⚙</button>
@@ -22,12 +22,14 @@
   <button id="btn-notify-permission" class="btn">Разрешить системные уведомления</button>
   <button id="btn-notify-test" class="btn">Проверить уведомление</button>
 </dialog>
+<dialog id="agent-settings" aria-labelledby="agent-title"></dialog>
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <section class="shell" id="overview">
   <div class="line heading"><h1>Агенты</h1><span id="summary"></span>
     <select class="push" aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option><option value="30">30 дней</option></select>
     <button class="btn" id="dense">☷ Список</button><button class="btn" id="reload" title="Обновить обзор">↻</button>
   </div>
+  <div class="line" id="migration-notice" role="status" hidden>Можно перенести секреты агентов</div>
   <div id="cards" class="grid">Загрузка…</div>
   <p class="muted">По сессиям, начатым за период, по всем моделям агента. Прочерк означает отсутствие данных.</p>
   <div class="line heading"><h2>Провайдеры</h2><span id="total"></span><small class="push">Кружок закрепляет вкладку · тяните за ⠿ для сортировки</small></div>
@@ -127,6 +129,6 @@
 <div id="alerts" class="alerts"></div>
 <div id="modal-root"></div>
 
-<script src="/app.js?v=1.1.1"></script>
+<script src="/app.js?v=1.1.2"></script>
 </body>
 </html>

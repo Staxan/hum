@@ -74,17 +74,19 @@ class RouteTests(unittest.TestCase):
             path.write_text('model: corrupt')
             raise OSError(self.route['api_key'])
         for writer in (broken, lambda path, cfg: None):
-            with patch('hermes_cli.config.atomic_config_replace', side_effect=writer):
+            with patch('connector._save_yaml', side_effect=writer):
                 ok, result = self.apply()
             self.assertFalse(ok)
             self.assertNotIn(self.route['api_key'], repr(result))
             self.assertEqual(self.cfg.read_bytes(), before)
             self.assertFalse(env.exists())
         env.write_bytes(b'OTHER=keep\r\n')
+        inode = env.stat().st_ino
         (self.home / 'sessions').mkdir()
         (self.home / 'sessions' / 'sessions.json').write_text('{')
         self.assertFalse(self.apply()[0])
         self.assertEqual(env.read_bytes(), b'OTHER=keep\r\n')
+        self.assertEqual(inode, env.stat().st_ino)
         self.assertEqual(self.cfg.read_bytes(), before)
 
     def test_invalid_route(self):
@@ -95,7 +97,8 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [self.cfg])
 
     def test_hermes_runtime(self):
-        # Separate process avoids config caches and the local providers.py module.
+        # Отдельный процесс исключает кэш настроек и локальный модуль providers.py.
+        import hermes_cli
         for mode in ('chat_completions', 'codex_responses'):
             self.route['api_mode'] = mode
             self.assertTrue(self.apply()[0])
@@ -110,11 +113,11 @@ assert runtime['base_url'] == 'https://new.example/v1'
 assert runtime['api_key'] == 'dummy-secret'
 """, mode], cwd=self.home, check=True, env={
                 'PATH': os.environ['PATH'], 'HOME': str(self.root),
+                'PYTHONPATH': str(Path(hermes_cli.__file__).resolve().parents[1]),
                 'HERMES_HOME': str(self.home), 'TMPDIR': str(self.root),
             })
 
     def test_switch(self):
-        before = self.cfg.read_bytes()
         env = self.home / '.env'
         env.write_text('KEEP=other\n')
         sessions = self.home / 'sessions' / 'sessions.json'
@@ -124,9 +127,9 @@ assert runtime['api_key'] == 'dummy-secret'
         self.assertTrue(ok, result)
         self.assertTrue(result['session_override_cleared'])
         self.assertEqual(json.loads(sessions.read_text()), {'meta':1,'sessions':{'chat':{'model_override':None}}})
-        backup = Path(result['backup'])
-        self.assertEqual(backup.read_bytes(), before)
-        for path in (env, backup, self.cfg):
+        self.assertIsNone(result['backup'])
+        self.assertFalse(list(self.home.glob('*hum-backup*')))
+        for path in (env, self.cfg):
             self.assertTrue(path.is_file())
             if os.name != 'nt':
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -140,6 +143,44 @@ assert runtime['api_key'] == 'dummy-secret'
         self.route.update(api_mode='chat_completions', api_key='rotated')
         ok, again = self.apply()
         self.assertTrue(ok, again)
-        self.assertNotEqual(again['backup'], result['backup'])
+        self.assertIsNone(again['backup'])
         self.assertEqual(dotenv_values(env)[name], 'rotated')
         self.assertEqual(YAML(typ='safe').load(self.cfg)['model']['api_mode'], 'chat_completions')
+
+    def test_local_reference(self):
+        env = self.home / '.env'
+        self.route['key_env'] = 'LOCAL_API_KEY'
+        with patch.dict(os.environ, {'LOCAL_API_KEY': self.route['api_key']}):
+            self.assertFalse(self.apply()[0])
+        self.assertFalse(env.exists())
+        env.write_bytes(b'LOCAL_API_KEY=other\n')
+        self.assertFalse(self.apply()[0])
+        self.assertEqual(env.read_bytes(), b'LOCAL_API_KEY=other\n')
+        env.write_bytes(b'LOCAL_API_KEY=dummy-secret\n')
+        for _ in range(2):
+            ok, result = self.apply()
+            self.assertTrue(ok, result)
+            cfg = YAML(typ='safe').load(self.cfg)
+            self.assertEqual(cfg['model']['key_env'], 'LOCAL_API_KEY')
+            self.assertEqual(cfg['providers']['hum-xingchi']['key_env'], 'LOCAL_API_KEY')
+            self.assertEqual(env.read_bytes(), b'LOCAL_API_KEY=dummy-secret\n')
+
+
+    def test_duplicate_reference(self):
+        env = self.home / '.env'
+        self.route['key_env'] = 'LOCAL_API_KEY'
+        env.write_bytes(b'LOCAL_API_KEY=old\nLOCAL_API_KEY=dummy-secret\n')
+        self.assertTrue(self.apply()[0])
+        self.assertEqual(env.read_bytes().count(b'LOCAL_API_KEY='), 1)
+        if os.name != 'nt':
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_yaml_no_copy(self):
+        self.cfg.write_bytes(b'model: [\n')
+        self.assertFalse(self.apply()[0])
+        self.assertEqual(list(self.home.iterdir()), [self.cfg])
+
+    def test_wrong_agent(self):
+        self.route['profile'] = 'other'
+        self.assertFalse(self.apply()[0])
+        self.assertFalse((self.home / '.env').exists())

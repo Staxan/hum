@@ -38,7 +38,7 @@ class Profiles(unittest.TestCase):
         def interrupted(path, cfg):
             path.write_bytes(b'partial')
             raise OSError
-        with patch('hermes_cli.config.atomic_config_write', side_effect=interrupted):
+        with patch('connector._save_yaml', side_effect=interrupted):
             self.assertFalse(connector.apply_model('work', 'new')[0])
         self.assertEqual(path.read_bytes(), before)
 

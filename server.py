@@ -19,7 +19,6 @@ from urllib.parse import parse_qs, urlparse
 try:  # обычная загрузка плагина — пакетом
     from .portable import acquire
     from . import catalog, connector, favorites, rules, watcher, providers, dashboard
-    from .model_check import probe_model
 except ImportError:  # прямой импорт модуля: отладочный запуск и тесты
     import providers, dashboard
     import catalog  # type: ignore
@@ -28,7 +27,6 @@ except ImportError:  # прямой импорт модуля: отладочн�
     import favorites  # type: ignore
     import rules  # type: ignore
     import watcher  # type: ignore
-    from model_check import probe_model  # type: ignore
 
 HOST = "127.0.0.1"
 # Порт по умолчанию — 8780. НЕ используем диапазон 8644-8648: его целиком занимают
@@ -139,7 +137,7 @@ def connect(profile_id, model_id, pid, restart=False, rule_id=None):
     if pid != 'unorouter' and (rule_id or any(
             b['profile_id'] == profile_id and b.get('enabled') for b in rules.list_bindings())):
         raise ValueError('Сначала отключите правило UnoRouter для этого агента')
-    ok, result = connector.apply_route(profile_id, model_id, pid, providers.get_route(pid))
+    ok, result = connector.apply_route(profile_id, model_id, pid, providers.get_route(pid, profile_id, model_id))
     if not ok:
         return {"ok": False, **result}
     restart_msg = ""
@@ -180,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.1.1"
+    server_version = "hum/1.1.2"
 
     def parse_request(self):
         if not super().parse_request():
@@ -200,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send_json(self, payload: Any, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -213,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
         ctype = _MIME_TYPES.get(path.suffix, "application/octet-stream")
         body = path.read_bytes()
         self.send_response(200)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'; connect-src 'self'; form-action 'none'; base-uri 'none'")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         # Стили и скрипты меняются при обновлении плагина — запрещаем кэш,
@@ -270,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({'agents': agent_list(int(days))})
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.1.1', 'has_key': bool(api_key())})
+                                    'version': '1.1.2', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
@@ -318,15 +319,42 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('Некорректный JSON') from None
         if not isinstance(body, dict):
             raise ValueError('Ожидается объект JSON')
+        try:
+            return self._dispatch_post(route, body)
+        except ValueError as exc:
+            # Не возвращаем введённые значения даже при ошибке сторонней библиотеки.
+            message = str(exc)
+            if any(body.get(k) and str(body[k]) in message for k in ('api_key', 'password', 'username')):
+                raise ValueError('Проверьте параметры подключения') from None
+            raise
+
+    def _dispatch_post(self, route, body):
         if route == '/api/providers/manage':
             providers.manage(body.get('provider_id'), body.get('action'))
             return self._send_json({'ok': True, 'providers': providers.list_public()})
         if route == '/api/providers/models':
             return self._send_json({'ok': True, 'models': providers.discover(body)})
         if route == '/api/providers/test':
-            return self._send_json({'ok': True, 'ticket': providers.test_provider(body)})
+            providers.test_provider(body)
+            return self._send_json({'ok': True})
         if route == '/api/providers/save':
-            return self._send_json({'ok': True, 'provider': providers.save(body.get('ticket', ''))})
+            return self._send_json({'ok': True, 'provider': providers.save(body)})
+        if route.startswith(('/api/proxy/', '/api/migration/')):
+            if __package__:
+                from . import agent_proxy, migration
+            else:
+                import agent_proxy, migration
+            profile = body.get('profile')
+            handlers = {
+                '/api/proxy/read': lambda: agent_proxy.read(profile),
+                '/api/proxy/save': lambda: agent_proxy.save(body),
+                '/api/proxy/check': lambda: agent_proxy.check(body),
+                '/api/migration/scan': lambda: migration.scan(profile),
+                '/api/migration/apply': lambda: migration.apply(profile, body.get('item_id')),
+            }
+            if route not in handlers:
+                return self._send_json({'ok': False, 'error': 'Маршрут не найден'}, 404)
+            return self._send_json({'ok': True, **handlers[route]()})
         pid = str(body.get('provider', 'unorouter'))
         if route in ('/api/connect', '/api/check', '/api/favorite'):
             model = str(body.get('model') or '').strip()
@@ -353,11 +381,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/check":
             model_id = str(body.get("model") or "").strip()
-            if pid != 'unorouter':
-                result = providers.check(pid, model_id)
-                return self._send_json(result, 200 if result.get('ok') else 502)
-            ok, result = probe_model(providers.get_route(pid)['api_key'], model_id)
-            return self._send_json(result, 200 if ok else 502)
+            profile = body.get('profile')
+            if not profile:
+                raise ValueError('Выберите агента')
+            result = providers.check(pid, model_id, profile)
+            return self._send_json(result, 200 if result.get('ok') else 502)
 
         if route == "/api/favorite":
             model_id = str(body.get("model") or "").strip()

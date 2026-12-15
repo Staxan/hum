@@ -43,10 +43,26 @@ def _unload() -> None:
 
 def register(ctx: Any) -> None:
     """Точка входа плагина: сервер, инструменты и профильный hook."""
-    _ensure_server()
+    from .agent_proxy import install_runtime
     on_unload = getattr(ctx, 'on_unload', None)
-    if _SERVER is not None and callable(on_unload):
-        on_unload(_unload)
+    release = install_runtime() if callable(on_unload) else None
+    try:
+        _ensure_server()
+    except Exception:
+        if release:
+            release()
+        raise
+    if release and callable(on_unload):
+        owner = _SERVER
+
+        def cleanup():
+            try:
+                if owner is not None and owner is _SERVER:
+                    _unload()
+            finally:
+                release()
+
+        on_unload(cleanup)
     _register_tools(ctx)
     register_hook = getattr(ctx, "register_hook", None)
     if callable(register_hook):

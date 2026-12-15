@@ -2,8 +2,7 @@
 
 Что делает «Подключить»:
   1. Находит профиль агента (каталог ``~/.hermes/profiles/<name>`` + дефолтный ``~/.hermes``).
-  2. Пишет ``model.default`` в его ``config.yaml`` через ``atomic_config_write`` — с бэкапом
-     файла и без риска оставить обрезанный YAML.
+  2. Записывает ``model.default`` в ``config.yaml`` с проверкой и откатом в памяти.
   3. Сбрасывает ``model_override`` в ``sessions.json``: сессионный override имеет приоритет
      над конфигом, поэтому старый ручной ``/model`` иначе победил бы свежее значение.
   4. Перезапускает gateway этого профиля.
@@ -19,14 +18,12 @@ import json
 import os
 
 if __package__:
-    from . import portable
+    from . import portable, profile_store
 else:
-    import portable
+    import portable, profile_store
 import re
 import hashlib
-import io
 import tempfile
-import threading
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -40,26 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_AGENT_LABELS = {"default": "default"}
 
 
-def _valid_profile(name: str) -> bool:
-    return isinstance(name, str) and bool(re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name))
-
-
-def hermes_home() -> Path:
-    """Корень Hermes текущего процесса."""
-    # Resolve every agent relative to the shared Hermes root, not the
-    # profile-local HERMES_HOME used by the Gateway that loaded this plugin.
-    # This central hum instance must be able to manage sibling profiles.
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if not env_home:
-        try:
-            from hermes_constants import get_default_hermes_root
-        except ImportError:
-            return Path.home() / '.hermes'
-        return get_default_hermes_root()
-    home = Path(env_home).expanduser()
-    if home.parent.name == "profiles":
-        home = home.parent.parent
-    return home
+_valid_profile = profile_store._valid_profile
+hermes_home = profile_store.hermes_home
 
 
 def profiles_root() -> Path:
@@ -127,25 +106,25 @@ def _read_route(config_path: Path) -> Tuple[str, str, str, str]:
     return "", "", "", ""
 
 
-def _backup_config(config_path: Path) -> Optional[Path]:
-    """Скопировать config.yaml в .backup — за один шаг от отката."""
-    try:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = config_path.with_suffix(f".yaml.hum-backup-{stamp}-{uuid.uuid4().hex}")
-        _write_private(backup, config_path.read_bytes())
-        return backup
-    except Exception:
-        return None
+def _save_yaml(path, config):
+    """Запись без промежуточных копий старых секретов на диске."""
+    import io
+    from ruamel.yaml import YAML
+    stream = io.StringIO()
+    YAML().dump(config, stream)
+    _write_private(path, stream.getvalue().encode('utf-8'))
 
 
 def _rollback(undo: dict, error: str) -> str:
     for target, content in reversed(undo.items()):
         try:
-            if content is None:
+            if target.name == '.env':
+                profile_store.restore_env(target.parent, content)
+            elif content is None:
                 target.unlink(missing_ok=True)
             elif not target.exists() or target.read_bytes() != content:
                 _write_private(target, content)
-        except OSError:
+        except (OSError, ValueError):
             error += '. Неполный откат изменений'
     return error
 
@@ -178,19 +157,16 @@ def apply_model(profile_id: str, model_id: str) -> Tuple[bool, Dict[str, Any]]:
     undo = {}
 
     try:
-        from hermes_cli.config import atomic_config_write, require_readable_config_before_write
-
-        cfg = require_readable_config_before_write(config_path)
+        from ruamel.yaml import YAML
+        config_path = profile_store.home(profile_id) / 'config.yaml'
+        cfg = YAML().load(config_path.read_bytes()) or {}
         model_cfg = cfg.get("model")
         if not isinstance(model_cfg, dict):
             model_cfg = {}
             cfg["model"] = model_cfg
         model_cfg["default"] = model_id
-        backup = _backup_config(config_path)
-        if backup is None:
-            return False, {"error": "Не удалось сохранить резервную копию config.yaml"}
-        undo[config_path] = backup.read_bytes()
-        atomic_config_write(config_path, cfg)
+        undo[config_path] = config_path.read_bytes()
+        _save_yaml(config_path, cfg)
         portable.protect(config_path)
         if read_current_model(config_path)[0] != model_id:
             raise ValueError
@@ -204,15 +180,21 @@ def apply_model(profile_id: str, model_id: str) -> Tuple[bool, Dict[str, Any]]:
         "label": profile["label"],
         "model": model_id,
         "config_path": str(config_path),
-        "backup": str(backup) if backup else None,
+        "backup": None,
         "session_override_cleared": cleared,
     }
 
 
-_WRITE_LOCK = threading.RLock()
+_WRITE_LOCK = profile_store.lock
 
 
 def _write_private(path: Path, content: bytes) -> None:
+    if path.exists() and (path.name == 'config.yaml' or (
+            path.name == 'providers.json' and any(row.get('api_key') for row in json.loads(content)))):
+        # Во время миграции в документе ещё могут оставаться другие ключи.
+        with profile_store.lock:
+            profile_store._update(path, lambda _: content)
+        return
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -223,18 +205,6 @@ def _write_private(path: Path, content: bytes) -> None:
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
-
-
-def _with_key(before: bytes, name: str, key: str) -> bytes:
-    from dotenv.parser import parse_stream
-
-    # Preserve unrelated multiline assignments, comments and line endings.
-    bindings = parse_stream(io.StringIO(before.decode('utf-8')))
-    text = ''.join(b.original.string for b in bindings if b.key != name)
-    if text and not text.endswith('\n'):
-        text += '\n'
-    value = key.replace('\\', '\\\\').replace("'", "\\'")
-    return (text + f"{name}='{value}'\n").encode()
 
 
 def _clear_json(path: Path, belongs, undo: dict) -> bool:
@@ -315,9 +285,9 @@ def route_ref(provider_id: str, url: str) -> str:
 def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -> Tuple[bool, Dict[str, Any]]:
     """Сохранить маршрут custom. Перезапуском Gateway управляет вызывающая сторона."""
     from dotenv import dotenv_values
-    from hermes_cli.config import atomic_config_replace, require_readable_config_before_write
+    from ruamel.yaml import YAML
 
-    if not isinstance(route, dict):
+    if not isinstance(route, dict) or route.get('profile', profile_id) != profile_id:
         return False, {'error': 'Некорректный маршрут'}
     url, key, mode = route.get('base_url'), route.get('api_key'), route.get('api_mode')
     if (not isinstance(provider_id, str) or not re.fullmatch(r'[\w.-]{1,128}', provider_id)
@@ -328,19 +298,18 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
             or ' ' in key or '${' in key):
         return False, {'error': 'Некорректные параметры маршрута'}
 
-    profile = next((p for p in list_profiles() if p['id'] == profile_id), None)
-    if not profile:
-        return False, {'error': 'Профиль не найден'}
-    home = Path(profile['home'])
-    path, env = home / 'config.yaml', home / '.env'
-    sessions = home / 'sessions' / 'sessions.json'
-    # A stale config must never send a new provider's secret to the old URL.
-    name = route_ref(provider_id, url)
     undo = {}
     try:
-        if any(x.is_symlink() for x in (home, path, env, sessions.parent, sessions)):
-            raise ValueError
-        cfg = require_readable_config_before_write(path)
+        home = profile_store.home(profile_id)
+        path, env = home / 'config.yaml', home / '.env'
+        name = route.get('key_env', route_ref(provider_id, url))
+        # Ссылка должна вести на ключ именно этого профиля, даже в общем Gateway.
+        if 'key_env' in route:
+            if (not isinstance(name, str) or not re.fullmatch('[A-Za-z_][A-Za-z_0-9]*', name)
+                    or dotenv_values(env, interpolate=False).get(name) != key):
+                raise ValueError
+        # Штатная диагностика Hermes сохраняет копию повреждённого YAML на диск.
+        cfg = YAML().load(path.read_bytes()) or {}
         old = cfg.get('model')
         model = dict(old) if isinstance(old, dict) else {}
         for field in ('api', 'api_key', 'api_key_env', 'key_cmd', 'transport', 'context_length',
@@ -351,24 +320,22 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
         alias = f'hum-{provider_id}'
         providers = cfg.setdefault('providers', {})
         endpoint = dict(base_url=url, api_mode=mode, key_env=name)
-        if alias in providers and not str(providers[alias].get('key_env', '')).startswith('HUM_ROUTE_'):
+        if (alias in providers and providers[alias].get('key_env') != name
+                and not str(providers[alias].get('key_env', '')).startswith('HUM_ROUTE_')):
             raise ValueError
         providers[alias] = endpoint
         model.update(default=model_id, provider=f'custom:{alias}', **endpoint)
         cfg['model'] = model
         original = env.read_bytes() if env.exists() else None
-        updated = _with_key(original or b'', name, key)
-        backup = _backup_config(path)
-        if not backup:
-            raise OSError
+        profile_store.update_env(home, {name: key})
         undo[env] = original
-        _write_private(env, updated)
-        if dotenv_values(env).get(name) != key:
+        if dotenv_values(env, interpolate=False).get(name) != key:
             raise ValueError
-        undo[path] = backup.read_bytes()
-        atomic_config_replace(path, cfg)
+        # Старый YAML может содержать ключи. Снимок нужен только до конца операции.
+        undo[path] = path.read_bytes()
+        _save_yaml(path, cfg)
         portable.protect(path)
-        saved = require_readable_config_before_write(path)
+        saved = YAML(typ='safe').load(path.read_bytes())
         if saved.get('model') != model or saved.get('providers', {}).get(alias) != endpoint:
             raise ValueError
         cleared = _clear_overrides(home, profile_id, undo)
@@ -376,8 +343,8 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
         error = 'Не удалось сохранить маршрут'
         error = _rollback(undo, error)
         return False, {'error': error}
-    return True, {'profile': profile_id, 'label': profile['label'], 'model': model_id,
-                  'provider_id': provider_id, 'config_path': str(path), 'backup': str(backup),
+    return True, {'profile': profile_id, 'label': DEFAULT_AGENT_LABELS.get(profile_id, profile_id), 'model': model_id,
+                  'provider_id': provider_id, 'config_path': str(path), 'backup': None,
                   'session_override_cleared': cleared}
 
 

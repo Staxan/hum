@@ -16,6 +16,15 @@ class Tools(unittest.TestCase):
         hum._register_tools(ctx)
         self.tools = {call.kwargs['name']: call.kwargs for call in ctx.register_tool.call_args_list}
 
+    def test_runtime_lifecycle(self):
+        ctx = Mock()
+        with patch.object(hum, '_ensure_server'), patch('hum.agent_proxy.install_runtime') as install:
+            hum.register(ctx)
+            install.assert_called_once_with()
+            for call in ctx.on_unload.call_args_list:
+                call.args[0]()
+            install.return_value.assert_called_once_with()
+
     def test_schema(self):
         params = self.tools['hum_connect']['schema']['parameters']
         self.assertEqual(set(params.get('required', [])), {'profile', 'provider', 'model'})
