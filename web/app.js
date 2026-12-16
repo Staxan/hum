@@ -703,29 +703,6 @@ function notificationPermission() {
   return ('Notification' in window) ? Notification.permission : 'unsupported';
 }
 
-async function requestNotificationPermission() {
-  if (!('Notification' in window)) {
-    toast('Браузер не поддерживает системные уведомления', 'err');
-    return 'unsupported';
-  }
-  const permission = await Notification.requestPermission();
-  updateNotificationButton();
-  toast(permission === 'granted'
-    ? 'Системные уведомления разрешены'
-    : 'Разрешение системных уведомлений не выдано', permission === 'granted' ? 'ok' : 'err');
-  return permission;
-}
-
-function updateNotificationButton() {
-  const button = $('#btn-notify-permission');
-  if (!button) return;
-  const permission = notificationPermission();
-  button.textContent = permission === 'granted'
-    ? 'Уведомления разрешены'
-    : 'Разрешить системные уведомления';
-  button.disabled = permission === 'granted' || permission === 'unsupported';
-}
-
 function systemNotification(ev) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   try {
@@ -734,15 +711,6 @@ function systemNotification(ev) {
     });
     note.onclick = () => { window.focus(); note.close(); };
   } catch (e) { /* системное уведомление недоступно — остаётся окно в странице */ }
-}
-
-function testNotification() {
-  $('#settings').close();
-  beep();
-  const ev = { id: 'test', kind: 'confirm', title: 'Проверка уведомлений hum',
-    body: 'Системное уведомление и звук работают.' };
-  showAlert(ev);
-  systemNotification(ev);
 }
 
 function showAlert(ev) {
@@ -778,8 +746,8 @@ async function pollEvents() {
     for (const ev of items) {
       lastEventId = Math.max(lastEventId, Number(ev.id));
       showAlert(ev);
-      if ($('#system').checked) systemNotification(ev);
-      if ($('#sound').checked) beep();
+      if (localStorage.getItem('hum-system') !== 'false') systemNotification(ev);
+      if (localStorage.getItem('hum-sound') !== 'false') beep();
     }
     if (items.length) localStorage.setItem('hum-last-event', String(lastEventId));
   } catch (e) { /* сеть недоступна — следующий тик */ }
@@ -810,9 +778,9 @@ $('#btn-rules').addEventListener('click', openRules);
 $('#btn-journal').addEventListener('click', openJournal);
 
 /* Кнопки разрешения и теста системных уведомлений. */
-$('#btn-notify-permission')?.addEventListener('click', requestNotificationPermission);
-$('#btn-notify-test')?.addEventListener('click', testNotification);
-updateNotificationButton();
+async function requestNotificationPermission() {
+  return 'Notification' in window ? Notification.requestPermission() : 'unsupported';
+}
 
 /* Обзор. Порядок хранится по ID, независимо от порядка ответа API. */
 let providers = [], pins = [], dragged = null;
@@ -1123,15 +1091,12 @@ document.addEventListener('click', e => {
   if (tab?.dataset.page === '') $('#target').value = '';
 });
 $('#reload').onclick = () => { loadProviders(); loadAgents(); };
-$('#gear').onclick = () => $('#settings').showModal();
-$('#settings .icon').onclick = () => $('#settings').close();
-$('#default-period').innerHTML = $('#period').innerHTML;
 function period(days) {
-  $('#period').value = $('#default-period').value = days;
+  $('#period').value = days;
   localStorage.setItem('hum-days', days);
 }
 period(localStorage.getItem('hum-days') || '7');
-$('#period').onchange = $('#default-period').onchange = e => { period(e.target.value); loadAgents(); };
+$('#period').onchange = e => { period(e.target.value); loadAgents(); };
 function density(dense) {
   $('#cards').classList.toggle('dense', dense);
   $('#dense').textContent = dense ? '▦ Карточки' : '☷ Список';
@@ -1139,12 +1104,6 @@ function density(dense) {
 }
 density(localStorage.getItem('hum-dense') === 'true');
 $('#dense').onclick = () => density(!$('#cards').classList.contains('dense'));
-for (const id of ['sound','system']) {
-  const field = $('#' + id);
-  field.checked = localStorage.getItem('hum-' + id) !== 'false';
-  field.onchange = () => localStorage.setItem('hum-' + id, field.checked);
-}
-
 /* Мастер добавления. Ключ хранится только в поле текущего диалога. */
 const presets = [
   {name:'UnoRouter', base_url:'https://api.unorouter.com/v1', api_mode:'chat_completions'},

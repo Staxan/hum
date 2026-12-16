@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import logging
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -178,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.1.2"
+    server_version = "hum/1.2.0"
 
     def parse_request(self):
         if not super().parse_request():
@@ -269,9 +270,22 @@ class Handler(BaseHTTPRequestHandler):
             if days not in ('1', '7', '30'):
                 raise ValueError('Выберите период 1, 7 или 30 дней')
             return self._send_json({'agents': agent_list(int(days))})
+        if route == '/api/update-version':
+            # Отправляем только запрос публичного манифеста без данных профиля.
+            import httpx
+            try:
+                response = httpx.get('https://raw.githubusercontent.com/Staxan/hum/master/plugin.yaml',
+                                     timeout=7, trust_env=False, follow_redirects=False)
+                response.raise_for_status()
+                match = re.search(r'(?m)^version: (\d+\.\d+\.\d+)\s*$', response.text)
+                if not match or 'name: hum' not in response.text.splitlines():
+                    raise ValueError
+                return self._send_json({'ok': True, 'version': match[1]})
+            except (httpx.HTTPError, ValueError):
+                return self._send_json({'ok': False, 'error': 'GitHub недоступен'}, 502)
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.1.2', 'has_key': bool(api_key())})
+                                    'version': '1.2.0', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:

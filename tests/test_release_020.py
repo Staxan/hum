@@ -326,7 +326,7 @@ class CentralInstallTest(unittest.TestCase):
 
     def test_plugin_manifest_declares_current_version_and_hook(self):
         manifest = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 1.1.2", manifest)
+        self.assertIn("version: 1.2.0", manifest)
         self.assertIn("pre_llm_call", manifest)
 
 
@@ -345,7 +345,7 @@ class WebContractTest(unittest.TestCase):
 
     def test_notification_permission_and_test_exist(self):
         self.assertIn("Notification.requestPermission", self.js)
-        self.assertIn("btn-notify-test", self.html)
+        self.assertIn("btn-notify-test", (Path(__file__).resolve().parents[1] / "web/settings.js").read_text(encoding="utf-8"))
         self.assertIn("new Notification", self.js)
 
     def test_another_model_wording(self):

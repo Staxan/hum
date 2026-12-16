@@ -18,7 +18,8 @@ class ProviderUI(unittest.TestCase):
         pw = sync_playwright().start()
         self.addCleanup(pw.stop)
         try:
-            browser = pw.chromium.launch()
+            import os
+            browser = pw.chromium.launch(executable_path=os.getenv('HUM_TEST_CHROMIUM'))
         except Exception as exc:
             if "Executable doesn't exist" in str(exc):
                 self.skipTest('Playwright Chromium required')
@@ -28,7 +29,7 @@ class ProviderUI(unittest.TestCase):
         self.page.set_default_timeout(1800)
         self.errors, self.providers, self.calls = [], [], []
         self.items = []
-        self.page.on('pageerror', self.errors.append)
+        self.page.on('pageerror', lambda error: self.errors.append(error))
         self.page.route('**/*', self.route)
 
     def route(self, route):
@@ -70,6 +71,31 @@ class ProviderUI(unittest.TestCase):
                     api_mode='chat_completions', enabled=True, has_key=True, editable=True,
                     in_use=False, source='api', models=['m1']) | values
 
+    def test_general_settings(self):
+        self.start(self.provider())
+        p = self.page
+        p.click('#gear')
+        p.select_option('#settings select', 'en')
+        p.click('[data-id="light"]')
+        p.click('[data-tab="1"]')
+        p.click('[data-id="30"]')
+        p.click('#settings-save')
+        p.reload(wait_until='networkidle')
+        self.assertEqual(p.locator('html').get_attribute('lang'), 'en')
+        self.assertEqual(p.input_value('#period'), '30')
+        self.assertTrue(p.evaluate('document.documentElement.classList.contains("light")'))
+        p.click('#gear')
+        p.select_option('#settings select', 'zh')
+        p.click('[data-id="dark"]')
+        p.keyboard.press('Escape')
+        self.assertEqual(p.locator('html').get_attribute('lang'), 'en')
+        p.click('#gear')
+        p.click('[data-tab="3"]')
+        p.click('#check-version')
+        p.wait_for_selector('#version-status.warn')
+        self.assertFalse(self.errors)
+        self.assertTrue(p.eval_on_selector('#settings', 'e=>e.scrollWidth<=e.clientWidth'))
+
     def start(self, *providers):
         self.providers.extend(providers)
         self.page.goto('http://hum.test/', wait_until='networkidle')
@@ -85,7 +111,7 @@ class ProviderUI(unittest.TestCase):
 
     def test_first_run(self):
         p = self.start()
-        self.assertIn('1.1.2', p.title())
+        self.assertIn('1.2.0', p.title())
         self.assertIn('Подключений пока нет', p.inner_text('body'))
         self.assertTrue(p.is_disabled('.card'))
         p.click('#providers button')

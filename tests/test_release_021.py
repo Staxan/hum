@@ -1,4 +1,4 @@
-"""Регрессионные тесты релиза hum 1.1.2.
+"""Регрессионные тесты релиза hum 1.2.0.
 
 Проверяют единый номер версии в манифесте, HTTP-сервере, документации и
 видимом заголовке веб-интерфейса.
@@ -11,11 +11,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 
 
 class Version100Test(unittest.TestCase):
-    """Версия 1.1.2 единообразно отображается во всех пользовательских точках."""
+    """Версия 1.2.0 единообразно отображается во всех пользовательских точках."""
 
     def test_manifest_uses_version_100(self):
         manifest = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
