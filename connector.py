@@ -276,9 +276,21 @@ def clear_session_override(profile_home: str) -> bool:
         return False
 
 
-def route_ref(provider_id: str, url: str) -> str:
+def legacy_route_ref(provider_id: str, url: str) -> str:
+    """Старое имя переменной (до 1.2.1): без имени провайдера. Только для чтения."""
     identity = hashlib.sha256(f'{provider_id}:{url}'.encode()).hexdigest()[:20].upper()
     return f'HUM_ROUTE_{identity}_API_KEY'
+
+
+def route_ref(provider_id: str, url: str) -> str:
+    """Каноническое имя переменной .env: HUM_ROUTE_<ПРОВАЙДЕР>_<хеш>_API_KEY.
+
+    Имя провайдера стоит в начале, чтобы ключи легко различались глазами
+    (UNOROUTER, XINGCHI и т. д.), хеш отделяет разные адреса и модели.
+    """
+    identity = hashlib.sha256(f'{provider_id}:{url}'.encode()).hexdigest()[:20].upper()
+    name = re.sub(r'[^A-Za-z0-9]+', '_', str(provider_id)).strip('_').upper()[:24] or 'PROVIDER'
+    return f'HUM_ROUTE_{name}_{identity}_API_KEY'
 
 
 @_serialized

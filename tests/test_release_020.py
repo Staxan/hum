@@ -326,7 +326,7 @@ class CentralInstallTest(unittest.TestCase):
 
     def test_plugin_manifest_declares_current_version_and_hook(self):
         manifest = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8")
-        self.assertIn("version: 1.2.0", manifest)
+        self.assertIn("version: 1.2.1", manifest)
         self.assertIn("pre_llm_call", manifest)
 
 

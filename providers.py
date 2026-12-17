@@ -247,7 +247,27 @@ def _credential(row, home, model=''):
         specific = connector.route_ref(row['id'], url + '#' + model)
         if specific in env:
             ref = specific
+    if ref not in env:
+        # Совместимость: имена переменных до 1.2.1 не содержали имя провайдера.
+        legacy = connector.legacy_route_ref(row['id'], url)
+        if legacy in env:
+            ref = legacy
     return ref, _profile_key(dict(key_env=ref), env)
+
+
+def _route_meta(provider_id):
+    """Реквизиты провайдера без ключа: сохранённое подключение, встроенный или из профилей."""
+    rows = _saved()
+    row = next((r for r in rows if r['id'] == provider_id), None)
+    if row is not None:
+        return row
+    if provider_id in _BUILTINS:
+        name, url, mode = _BUILTINS[provider_id]
+        return dict(id=provider_id, name=name, base_url=url, api_mode=mode, models=[])
+    for detected in _detected(rows, None):
+        if detected['id'] == provider_id:
+            return detected
+    return None
 
 
 def get_route(provider_id, profile='default', model='') -> dict:
@@ -262,7 +282,49 @@ def get_route(provider_id, profile='default', model='') -> dict:
         ref, key = _credential(row, home, model)
         if key:
             return dict(base_url=row['base_url'], api_mode=row['api_mode'], api_key=key, key_env=ref)
+    # Ключ профиля в .env без записи в config.yaml (например, профиль ещё не подключался
+    # или ключ задан в настройках агента до первого переключения).
+    meta = row or _route_meta(provider_id)
+    if meta and meta.get('enabled', True):
+        ref, key = _credential(meta, home, model)
+        if key:
+            return dict(base_url=meta['base_url'], api_mode=meta['api_mode'], api_key=key, key_env=ref)
     raise ValueError('Провайдер отключён, не найден или не задан ключ API.')
+
+
+def profile_has_key(profile, provider_id) -> bool:
+    """Есть ли у профиля ключ провайдера (в его .env или в config.yaml)."""
+    try:
+        home = profile_store.home(profile)
+    except (ValueError, OSError):
+        return False
+    rows = _saved()
+    row = next((r for r in rows if r['id'] == provider_id), None)
+    if row and row.get('enabled', True) and _credential(row, home)[1]:
+        return True
+    for detected in _detected(rows, profile):
+        if detected['id'] == provider_id and detected['api_key']:
+            return True
+    meta = row or _route_meta(provider_id)
+    return bool(meta and meta.get('enabled', True) and _credential(meta, home)[1])
+
+
+def set_profile_key(profile, provider_id, api_key) -> dict:
+    """Записать ключ провайдера в .env выбранного профиля под каноническим именем."""
+    meta = _route_meta(provider_id)
+    if meta is None or not meta.get('enabled', True):
+        raise ValueError('Провайдер не найден или отключён.')
+    key = _field(api_key, 8192)
+    if not key.isascii() or ' ' in key or key.startswith('${') or key in meta['base_url']:
+        raise ValueError('Проверьте ключ API.')
+    home = profile_store.home(profile)
+    ref = connector.route_ref(provider_id, str(meta['base_url']))
+    with _LOCK:
+        try:
+            profile_store.update_env(home, {ref: key})
+        except OSError:
+            raise ValueError('Не удалось сохранить ключ провайдера.') from None
+    return dict(key_env=ref)
 
 
 def _field(value, limit=512):

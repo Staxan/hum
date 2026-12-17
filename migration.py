@@ -21,6 +21,14 @@ else:
 _SIGNING_KEY = secrets.token_bytes(32)
 
 
+def _canonical_id(source, url):
+    """Идентификатор провайдера для канонического имени переменной .env."""
+    for pid, (_, builtin_url, _) in providers._BUILTINS.items():
+        if url == builtin_url:
+            return pid
+    return source
+
+
 def _entries(config):
     model = config.get('model')
     if isinstance(model, dict):
@@ -90,7 +98,7 @@ def _inventory(profile):
             name = connector.route_ref(source, entry['base_url'])
             source = 'hum/' + source
         else:
-            name = name or connector.route_ref(source, url)
+            name = name or connector.route_ref(_canonical_id(source, url), url)
         saved = env.get(name)
         status = 'inline' if key else 'env' if saved else 'missing'
         if legacy and key:

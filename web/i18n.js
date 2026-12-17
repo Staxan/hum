@@ -1,11 +1,11 @@
-/* hum 1.2.0 — переводы панели. Ключ словаря — текст на русском, поэтому
+/* hum 1.2.1 — переводы панели. Ключ словаря — текст на русском, поэтому
    новые языки и строки добавляются здесь, без изменения логики интерфейса. */
 (() => {
   'use strict';
 
   /* [русский, английский, китайский] */
   const PAIRS = [
-    ['hum 1.2.0 — Агенты и провайдеры', 'hum 1.2.0 — Agents and providers', 'hum 1.2.0 — 智能体与提供商'],
+    ['hum 1.2.1 — Агенты и провайдеры', 'hum 1.2.1 — Agents and providers', 'hum 1.2.1 — 智能体与提供商'],
     ['Каталоги', 'Catalogs', '目录'],
     ['＋ Добавить провайдера', '＋ Add provider', '＋ 添加提供商'],
     ['Журнал', 'Journal', '日志'],
@@ -166,6 +166,14 @@
       'Restart affects all gateways at once — agents are unresponsive for 10–30 seconds.',
       '重启会同时影响所有 gateway——智能体将 10–30 秒无响应。'],
     ['Ключ только для проверяемой модели', 'Key only for the tested model', '密钥仅用于被检查的模型'],
+    ['Ключ провайдера', 'Provider key', '提供商密钥'],
+    ['Провайдер', 'Provider', '提供商'],
+    ['Сохранить ключ', 'Save key', '保存密钥'],
+    ['Вставьте ключ API', 'Paste the API key', '粘贴 API 密钥'],
+    ['Ключ уже сохранён для этого провайдера', 'Key is already saved for this provider', '该提供商的密钥已保存'],
+    ['Ключ для этого провайдера не задан', 'No key for this provider', '未设置该提供商的密钥'],
+    ['Сохраняю…', 'Saving…', '保存中…'],
+    ['Ключ сохранён', 'Key saved', '密钥已保存'],
     ['Если /models не поддерживается, укажите модели вручную.',
       'If /models is not supported, enter models manually.', '如果不支持 /models，请手动输入模型。'],
     ['ID моделей по одному в строке', 'Model IDs, one per line', '模型 ID，每行一个'],
@@ -378,7 +386,7 @@
   function set(next) {
     lang = ['ru', 'en', 'zh'].includes(next) ? next : 'en';
     document.documentElement.lang = lang;
-    document.title = tr('hum 1.2.0 — Агенты и провайдеры');
+    document.title = tr('hum 1.2.1 — Агенты и провайдеры');
     walk(document.body);
   }
 

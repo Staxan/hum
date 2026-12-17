@@ -129,7 +129,7 @@ def provider_catalog(pid, force=False):
     return dashboard.catalog_for(public_provider(pid))
 
 
-def connect(profile_id, model_id, pid, restart=False, rule_id=None):
+def connect(profile_id, model_id, pid, restart=False, rule_id=None, api_key=None):
     """Общий маршрут подключения из панели и инструментов Hermes."""
     if not profile_id or not model_id or not pid or not isinstance(restart, bool):
         raise ValueError('Укажите профиль, модель, провайдера и корректный режим перезапуска')
@@ -138,6 +138,9 @@ def connect(profile_id, model_id, pid, restart=False, rule_id=None):
     if pid != 'unorouter' and (rule_id or any(
             b['profile_id'] == profile_id and b.get('enabled') for b in rules.list_bindings())):
         raise ValueError('Сначала отключите правило UnoRouter для этого агента')
+    # Ключ, введённый в мастере, сохраняется в .env именно этого профиля.
+    if isinstance(api_key, str) and api_key.strip():
+        providers.set_profile_key(profile_id, pid, api_key)
     ok, result = connector.apply_route(profile_id, model_id, pid, providers.get_route(pid, profile_id, model_id))
     if not ok:
         return {"ok": False, **result}
@@ -157,6 +160,7 @@ def connect(profile_id, model_id, pid, restart=False, rule_id=None):
 def agent_list(days):
     index = providers.route_index()
     agents = connector.list_profiles()
+    provider_ids = [row['id'] for row in providers.list_public()]
     for agent in agents:
         url = str(agent.pop('base_url', '') or '').rstrip('/')
         pid = str(agent.get('provider') or '').removeprefix('custom:')
@@ -168,6 +172,8 @@ def agent_list(days):
         elif urlparse(url).hostname == 'api.xingchiapi.com':
             pid = 'xingchi'
         agent['provider_id'] = pid
+        # Какие провайдеры уже имеют ключ в этом профиле (для мастера подключения).
+        agent['keys'] = {name: providers.profile_has_key(agent['id'], name) for name in provider_ids}
         agent['running'] = connector.gateway_running(agent['id'])
         agent.update(dashboard.usage(agent['home'], days))
     return agents
@@ -179,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.2.0"
+    server_version = "hum/1.2.1"
 
     def parse_request(self):
         if not super().parse_request():
@@ -285,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({'ok': False, 'error': 'GitHub недоступен'}, 502)
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.2.0', 'has_key': bool(api_key())})
+                                    'version': '1.2.1', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
@@ -369,6 +375,12 @@ class Handler(BaseHTTPRequestHandler):
             if route not in handlers:
                 return self._send_json({'ok': False, 'error': 'Маршрут не найден'}, 404)
             return self._send_json({'ok': True, **handlers[route]()})
+        if route == '/api/profile/key':
+            profile = str(body.get('profile') or '').strip()
+            provider = str(body.get('provider') or '').strip()
+            if not profile or not provider:
+                raise ValueError('Укажите профиль и провайдера.')
+            return self._send_json({'ok': True, **providers.set_profile_key(profile, provider, body.get('api_key'))})
         pid = str(body.get('provider', 'unorouter'))
         if route in ('/api/connect', '/api/check', '/api/favorite'):
             model = str(body.get('model') or '').strip()
@@ -379,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
             model_id = str(body.get("model") or "").strip()
             profile_id = str(body.get("profile") or "").strip()
             restart = body.get("restart", True)
-            result = connect(profile_id, model_id, pid, restart, body.get('rule_id'))
+            result = connect(profile_id, model_id, pid, restart, body.get('rule_id'), body.get('api_key'))
             if not result['ok']:
                 return self._send_json(result, 400)
             # Мастер передаёт правило: подключаем его к этому агенту. Само правило

@@ -362,3 +362,52 @@ class Providers(unittest.TestCase):
             p.get_route(pid, 'demo', 'other')
 
 
+
+
+class ProfileKeyTest(unittest.TestCase):
+    """Ключ провайдера хранится в .env профиля и не требует записи в config.yaml."""
+
+    BASE = 'https://api.unorouter.com/v1'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.profile = self.home / 'profiles' / 'demo'
+        self.profile.mkdir(parents=True)
+        for home in (self.home, self.profile):
+            (home / 'config.yaml').write_text('{}')
+        self.enterContext(patch.dict(os.environ, {'HERMES_HOME': str(self.profile)}, clear=True))
+
+    def test_route_ref_contains_provider_name(self):
+        ref = p.connector.route_ref('unorouter', self.BASE)
+        self.assertTrue(ref.startswith('HUM_ROUTE_UNOROUTER_'), ref)
+        self.assertTrue(ref.endswith('_API_KEY'))
+        self.assertIn('XINGCHI', p.connector.route_ref('xingchi', self.BASE))
+        self.assertNotEqual(p.connector.route_ref('unorouter', self.BASE),
+                            p.connector.route_ref('xingchi', self.BASE))
+
+    def test_key_in_env_without_config_entry(self):
+        ref = p.connector.route_ref('unorouter', self.BASE)
+        (self.profile / '.env').write_text(f"{ref}='profile-secret'\n")
+        self.assertTrue(p.profile_has_key('demo', 'unorouter'))
+        self.assertFalse(p.profile_has_key('demo', 'xingchi'))
+        route = p.get_route('unorouter', 'demo')
+        self.assertEqual((route['api_key'], route['key_env']), ('profile-secret', ref))
+        self.assertEqual(route['base_url'], self.BASE)
+
+    def test_set_profile_key_writes_only_target_profile(self):
+        from dotenv import dotenv_values
+        result = p.set_profile_key('demo', 'unorouter', 'new-secret')
+        ref = p.connector.route_ref('unorouter', self.BASE)
+        self.assertEqual(result['key_env'], ref)
+        self.assertEqual(dotenv_values(self.profile / '.env')[ref], 'new-secret')
+        self.assertNotIn('new-secret', (self.profile / 'config.yaml').read_text())
+        self.assertFalse(dotenv_values(self.home / '.env').get(ref) if (self.home / '.env').exists() else False)
+        self.assertEqual(p.get_route('unorouter', 'demo')['api_key'], 'new-secret')
+
+    def test_set_profile_key_rejects_unknown_provider_and_bad_key(self):
+        with self.assertRaises(ValueError):
+            p.set_profile_key('demo', 'unknown-provider', 'secret')
+        with self.assertRaises(ValueError):
+            p.set_profile_key('demo', 'unorouter', 'bad key with spaces')

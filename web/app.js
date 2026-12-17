@@ -463,6 +463,7 @@ async function openWizard(modelId, agentId) {
   if (provider !== state.provider) return;
   const agent = state.agents.find((a) => a.id === agentId) ||
     { id: agentId, label: agentId, model: '' };
+  const needKey = !!(agent.keys && agent.keys[provider] === false);
   showModal(`
     <div class="modal-head"><h2>Подключение модели</h2><button class="icon" data-close>×</button></div>
     <div class="modal-body">
@@ -471,6 +472,9 @@ async function openWizard(modelId, agentId) {
         <div><span class="lbl">Агент</span><b>${esc(agent.label || agent.id)}</b>
           <span class="muted"> · сейчас: ${esc(providerById(agent.provider_id)?.name || agent.provider_id)} / ${esc(agent.model || 'не задана')}</span></div>
       </div>
+      ${needKey ? `<label class="field">API-ключ ${esc(providerById(provider)?.name || provider)}
+        <input id="wz-key" type="password" autocomplete="new-password" placeholder="Вставьте ключ API">
+        <small>Ключ сохранится в .env профиля ${esc(agent.label || agentId)} и будет использоваться только им.</small></label>` : ''}
       ${provider === 'unorouter' ? `<label class="field">Правило автопереключения
         <select id="wz-rule">
           <option value="">— без правила —</option>
@@ -500,6 +504,8 @@ async function openWizard(modelId, agentId) {
 
   $('#wz-go').addEventListener('click', async () => {
     const btn = $('#wz-go');
+    const keyInput = $('#wz-key');
+    if (keyInput && !keyInput.value.trim()) { toast('Укажите API-ключ', 'err'); return; }
     btn.disabled = true; btn.textContent = 'Подключаю…';
     try {
       let rule = null;
@@ -521,6 +527,7 @@ async function openWizard(modelId, agentId) {
       const res = await apiJson('/api/connect', 'POST', {
         provider, model: targetModel, profile: agentId,
         restart: $('#wz-restart').checked, rule_id: ruleId,
+        api_key: keyInput ? keyInput.value.trim() : '',
       });
       if (!res.ok) throw new Error(res.error || 'Не удалось подключить');
       closeModal();
@@ -971,6 +978,13 @@ function agentSettings(profile) {
       <div class="line"><button class="btn" id="proxy-check">Проверить IP</button>
         <button class="btn primary push" id="proxy-save">Сохранить</button></div>
     </fieldset><p role="status" id="proxy-result"></p>
+    <fieldset><legend>Ключ провайдера</legend>
+      <label class="field">Провайдер<select id="key-provider">${providers.map(p =>
+        `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></label>
+      <label class="field">API-ключ<input id="key-value" type="password" autocomplete="new-password" placeholder="Вставьте ключ API"></label>
+      <div class="line"><button class="btn primary" id="key-save">Сохранить ключ</button></div>
+      <p role="status" id="key-result"></p>
+    </fieldset>
     <fieldset><legend>Перенос секретов</legend><div id="migrations" role="status"></div></fieldset>`;
   const group = box.querySelector('fieldset'), result = $('#proxy-result');
   const type = $('#proxy-type'), host = $('#proxy-host'), port = $('#proxy-port');
@@ -1019,6 +1033,27 @@ function agentSettings(profile) {
   }
   $('#proxy-check').onclick = () => proxy('check');
   $('#proxy-save').onclick = () => proxy('save');
+  const keyAgent = state.agents.find(a => a.id === profile) || {};
+  const keyProvider = $('#key-provider'), keyValue = $('#key-value'), keyResult = $('#key-result');
+  if (keyAgent.provider_id) keyProvider.value = keyAgent.provider_id;
+  const showKeyStatus = () => {
+    keyResult.textContent = keyAgent.keys && keyAgent.keys[keyProvider.value]
+      ? 'Ключ уже сохранён для этого провайдера' : 'Ключ для этого провайдера не задан';
+  };
+  keyProvider.onchange = showKeyStatus;
+  showKeyStatus();
+  $('#key-save').onclick = async () => {
+    const value = keyValue.value.trim();
+    if (!value) { keyResult.textContent = 'Укажите API-ключ'; return; }
+    keyResult.textContent = 'Сохраняю…';
+    try {
+      await agentPost('profile/key', profile, { provider: keyProvider.value, api_key: value });
+      keyValue.value = '';
+      if (!keyAgent.keys) keyAgent.keys = {};
+      keyAgent.keys[keyProvider.value] = true;
+      keyResult.textContent = 'Ключ сохранён';
+    } catch (e) { keyResult.textContent = e.message; }
+  };
   box.showModal();
   proxy('read');
   migrations(profile, $('#migrations'));

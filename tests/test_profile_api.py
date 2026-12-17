@@ -39,6 +39,22 @@ class ProfileApiTest(unittest.TestCase):
             self.assertEqual(self.post('check', profile='alpha', model='example')[0], 200)
             check.assert_called_once_with('unorouter', 'example', 'alpha')
 
+    def test_connect_passes_api_key_and_saves_it(self):
+        with patch.object(server.providers, 'set_profile_key') as save, \
+             patch.object(server.providers, 'get_route') as route, \
+             patch.object(server.connector, 'apply_route', return_value=(True, {})):
+            server.connect('alpha', 'example', 'unorouter', False, None, 'typed-secret')
+            save.assert_called_once_with('alpha', 'unorouter', 'typed-secret')
+            route.assert_called_once_with('unorouter', 'alpha', 'example')
+
+    def test_profile_key_endpoint(self):
+        with patch.object(server.providers, 'set_profile_key', return_value={'key_env': 'HUM_ROUTE_UNOROUTER_X_API_KEY'}) as save:
+            status, result = self.post('profile/key', profile='alpha', provider='unorouter', api_key='typed-secret')
+            self.assertEqual(status, 200)
+            self.assertTrue(result['ok'])
+            save.assert_called_once_with('alpha', 'unorouter', 'typed-secret')
+            self.assertNotIn('typed-secret', json.dumps(result))
+
     def test_no_cached_ticket(self):
         with patch.object(server.providers, 'test_provider', return_value='unused'):
             self.assertEqual(self.post('providers/test', profile='alpha'), (200, {'ok': True}))

@@ -1,5 +1,5 @@
 name: hum
-version: 1.2.0
+version: 1.2.1
 description: "Управление моделями и провайдерами Hermes, обзор агентов и правила UnoRouter."
 author: "Staxan"
 kind: backend
