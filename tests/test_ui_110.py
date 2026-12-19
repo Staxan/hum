@@ -111,7 +111,7 @@ class ProviderUI(unittest.TestCase):
 
     def test_first_run(self):
         p = self.start()
-        self.assertIn('1.2.1', p.title())
+        self.assertIn('1.3.0', p.title())
         self.assertIn('Подключений пока нет', p.inner_text('body'))
         self.assertTrue(p.is_disabled('.card'))
         p.click('#providers button')
@@ -273,6 +273,31 @@ class ProviderUI(unittest.TestCase):
         self.assertIn('Нет ключа', p.inner_text('#providers'))
         self.assertFalse(p.locator('#providers [data-action]').count())
         self.assertTrue(p.is_disabled('.card'))
+
+    def test_local_provider_without_key(self):
+        # Локальный сервер без ключа доступен: карточка активна, «Нет ключа» не показывается.
+        self.start(self.provider(id='local-test', name='ollama', source='profiles', editable=False,
+                                 has_key=False, local=True, models=['m1']))
+        p = self.page
+        self.assertIn('Локальный сервер · без ключа', p.inner_text('#providers'))
+        self.assertNotIn('Нет ключа', p.inner_text('#providers'))
+        self.assertTrue(p.is_enabled('#providers [data-page="local-test"]'))
+
+    def test_add_local_provider_without_key(self):
+        # Мастер пропускает http-адрес локальной сети без API-ключа.
+        p = self.start()
+        p.click('#add')
+        self.choose_agent(p)
+        p.fill('#nm', 'Ollama LAN')
+        p.fill('#url', 'http://192.168.1.108:11434/v1')
+        for _ in range(3):
+            p.click('#next')
+        p.wait_for_selector('#confirmation')
+        p.click('#next')
+        p.wait_for_selector('#catalog')
+        saved = dict(self.calls)['/api/providers/save']
+        self.assertEqual(saved['api_key'], '')
+        self.assertEqual(saved['base_url'], 'http://192.168.1.108:11434/v1')
 
     def test_create(self):
         self.page.set_viewport_size({'width': 1240, 'height': 850})

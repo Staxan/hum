@@ -95,7 +95,8 @@ def _profiles(saved, profile=None, secrets_seen=None):
                     continue
                 entry = dict(item, name=item.get('name') or str(alias))
                 if selected and selected in (alias, entry['name']):
-                    if not model.get('base_url') or model['base_url'] == entry.get('base_url'):
+                    entry_url = entry.get('base_url') or entry.get('api')
+                    if not model.get('base_url') or model['base_url'] == entry_url:
                         model = {**entry, **model}
                 named.append(entry)
         for i, entry in enumerate([model, *named]):
@@ -137,9 +138,14 @@ def _detected(saved, profile=None, secrets_seen=None):
             continue
         if not isinstance(name, str) or (key and key in name):
             name = urlsplit(url).hostname
+        # Локальный сервер без ключа один на все профили: секретов у него нет,
+        # поэтому не показываем отдельную карточку для каждого профиля.
+        local = bool(url) and not key and connector.is_local_url(url)
+        if local:
+            pid = 'local-' + hashlib.sha256(f'{url}:{mode}'.encode()).hexdigest()[:20]
         matches = [r for r in rows.values() if r['base_url'] == url and r['api_mode'] == mode
-                   and (r['origin'] == origin or pid in _BUILTINS)
-                   and (pid in _BUILTINS or not key or not r.get('api_key') or key == r['api_key'])]
+                   and (r['origin'] == origin or pid in _BUILTINS or local)
+                   and (pid in _BUILTINS or local or not key or not r.get('api_key') or key == r['api_key'])]
         if matches:
             row = matches[0]
         else:
@@ -197,9 +203,11 @@ def _public(row, keys=()):
     for field in ('base_url', 'name'):
         if any(secret in public[field] for secret in keys):
             public[field] = ''
+    local = connector.is_local_url(row['base_url'])
     return dict(public, models=[m for m in row['models'] if not any(secret in m for secret in keys)],
                 enabled=row.get('enabled', True), editable=row['source'] != 'profiles',
-                in_use=row.get('in_use', False), has_key=bool(key or row.get('has_key')))
+                in_use=row.get('in_use', False), has_key=bool(key or row.get('has_key') or local),
+                local=local)
 
 
 def _rows(secrets_seen=None):
@@ -289,6 +297,10 @@ def get_route(provider_id, profile='default', model='') -> dict:
         ref, key = _credential(meta, home, model)
         if key:
             return dict(base_url=meta['base_url'], api_mode=meta['api_mode'], api_key=key, key_env=ref)
+        if connector.is_local_url(meta['base_url']):
+            # Локальный сервер (Ollama, LM Studio) обычно без ключа: key_env не задаём,
+            # Hermes сам подставит no-key-required.
+            return dict(base_url=meta['base_url'], api_mode=meta['api_mode'], api_key='', key_env='')
     raise ValueError('Провайдер отключён, не найден или не задан ключ API.')
 
 
@@ -306,7 +318,8 @@ def profile_has_key(profile, provider_id) -> bool:
         if detected['id'] == provider_id and detected['api_key']:
             return True
     meta = row or _route_meta(provider_id)
-    return bool(meta and meta.get('enabled', True) and _credential(meta, home)[1])
+    return bool(meta and meta.get('enabled', True) and (
+        _credential(meta, home)[1] or connector.is_local_url(meta['base_url'])))
 
 
 def set_profile_key(profile, provider_id, api_key) -> dict:
@@ -336,11 +349,15 @@ def _field(value, limit=512):
 def _route(body):
     if not isinstance(body, dict) or body.get('api_mode') not in _MODES:
         raise ValueError('Укажите поддерживаемый режим API.')
-    key = _field(body.get('api_key'), 8192)
-    if not key.isascii() or ' ' in key or key.startswith('${'):
-        raise ValueError('Проверьте ключ API.')
-    return dict(base_url=_field(body.get('base_url'), 2048).rstrip('/'),
-                api_key=key, api_mode=body['api_mode'])
+    url = _field(body.get('base_url'), 2048).rstrip('/')
+    raw = body.get('api_key')
+    key = '' if raw in (None, '') else _field(raw, 8192)
+    if key:
+        if not key.isascii() or ' ' in key or key.startswith('${'):
+            raise ValueError('Проверьте ключ API.')
+    elif not connector.is_local_url(url):
+        raise ValueError('Укажите ключ API. Без ключа допускается только локальный адрес.')
+    return dict(base_url=url, api_key=key, api_mode=body['api_mode'])
 
 
 def _external(ip):
@@ -348,14 +365,20 @@ def _external(ip):
     return addr.is_global and not addr.is_multicast and not addr.is_reserved
 
 
-def _endpoint(url):
+def _endpoint(url, local=False):
     try:
         parts = urlsplit(url)
         host = parts.hostname or ''
         port = parts.port
-        if (parts.scheme != 'https' or not host or parts.username is not None or port == 0
-                or any(c in url for c in '? #\\') or '%' in host or not url.isascii()
-                or host.rstrip('.').endswith(('.localhost', '.local', '.internal'))):
+        if (not host or parts.username is not None or port == 0
+                or any(c in url for c in '? #\\') or '%' in host or not url.isascii()):
+            raise ValueError
+        if local:
+            # Локальная сеть: http допустим, адрес не выходит за пределы машины/LAN.
+            if parts.scheme not in ('http', 'https') or not connector.is_local_url(url):
+                raise ValueError
+            return parts, None
+        if parts.scheme != 'https' or host.rstrip('.').endswith(('.localhost', '.local', '.internal')):
             raise ValueError
         try:
             literal = ipaddress.ip_address(host)
@@ -390,18 +413,27 @@ def _proxy_tls(host):
     return context
 
 
-def _request(route, suffix, payload=None, profile='default'):
-    parts, ip = _endpoint(route['base_url'])
-    headers = {'Authorization': 'Bearer ' + route['api_key'], 'Accept': 'application/json',
-               'Host': parts.netloc, 'Accept-Encoding': 'identity'}
+def _request(route, suffix, payload=None, profile='default', timeout=None):
+    url = route['base_url']
+    local = connector.is_local_url(url)
+    parts, ip = _endpoint(url, local)
+    headers = {'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+    if route.get('api_key'):
+        headers['Authorization'] = 'Bearer ' + route['api_key']
+    if ip:
+        headers['Host'] = parts.netloc
     proxy = agent_proxy.proxy_url(profile)
     raw = bytearray()
+    if timeout is None:
+        timeout = httpx.Timeout(180.0, connect=3.0) if local else 45
     try:
-        target = httpx.URL(route['base_url'] + suffix).copy_with(host=ip)
-        with httpx.Client(proxy=proxy, trust_env=False, follow_redirects=False, timeout=45,
-                          verify=_proxy_tls(parts.hostname) if proxy else True) as client:
+        target = httpx.URL(url + suffix)
+        if ip:
+            target = target.copy_with(host=ip)
+        with httpx.Client(proxy=proxy, trust_env=False, follow_redirects=False, timeout=timeout,
+                          verify=_proxy_tls(parts.hostname) if proxy and ip else True) as client:
             with client.stream('POST' if payload else 'GET', target, headers=headers, json=payload,
-                               extensions={'sni_hostname': parts.hostname}) as response:
+                               extensions={'sni_hostname': parts.hostname} if ip else None) as response:
                 status = response.status_code
                 if 200 <= status < 300:
                     for chunk in response.iter_bytes():
@@ -443,9 +475,9 @@ def _draft(body):
     route = _route(body)
     if old and old['id'] in _BUILTINS and (route['base_url'], route['api_mode']) != _BUILTINS[old['id']][1:]:
         raise ValueError('Для другого адреса или протокола добавьте отдельное подключение.')
-    if old and route['base_url'] != old['base_url'] and route['api_key'] == previous:
+    if old and route['api_key'] and route['base_url'] != old['base_url'] and route['api_key'] == previous:
         raise ValueError('При изменении адреса укажите новый ключ API.')
-    if route['api_key'] in route['base_url']:
+    if route['api_key'] and route['api_key'] in route['base_url']:
         raise ValueError('Проверьте адрес провайдера.')
     return route, old, previous
 
@@ -456,24 +488,48 @@ def discover(body) -> list[str]:
     if isinstance(data, list):
         models = dict.fromkeys(item['id'].strip() for item in data if isinstance(item, dict)
                                and isinstance(item.get('id'), str) and item['id'].strip()
-                               and item['id'].isprintable() and route['api_key'] not in item['id'])
+                               and item['id'].isprintable()
+                               and (not route['api_key'] or route['api_key'] not in item['id']))
         if models:
             return list(models)
     raise ValueError('Нет доступных моделей. Укажите модель вручную.')
 
 
+def local_discover(provider_id) -> list[str]:
+    """Свежий список моделей локального сервера; пусто, если он недоступен."""
+    meta = _route_meta(provider_id)
+    if not meta or not connector.is_local_url(meta.get('base_url', '')):
+        return []
+    try:
+        data = _request({'base_url': meta['base_url'], 'api_key': ''}, '/models', timeout=3.0).get('data')
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return list(dict.fromkeys(
+        item['id'].strip() for item in data
+        if isinstance(item, dict) and isinstance(item.get('id'), str)
+        and item['id'].strip() and item['id'].isprintable()))
+
+
 def _probe(route, model, profile='default'):
     profile = route.get('profile', profile)
     prompt = 'Ответь одним словом: ОК.'
-    if route['api_key'] in model:
+    if route.get('api_key') and route['api_key'] in model:
         raise ValueError('Проверьте идентификатор модели.')
     if route['api_mode'] == 'chat_completions':
         data = _request(route, '/chat/completions', dict(
             model=model, messages=[dict(role='user', content=prompt)], max_tokens=64, stream=False), profile)
+        message = {}
         try:
-            text = data['choices'][0]['message']['content']
+            message = data['choices'][0]['message']
+            text = message['content']
         except (KeyError, IndexError, TypeError):
             text = None
+        if not (isinstance(text, str) and text.strip()) and isinstance(message, dict):
+            # Reasoning-модели (qwen, deepseek-r1 и др.) при малом лимите отвечают
+            # только блоком размышлений. Модель при этом жива — берём этот текст.
+            text = message.get('reasoning') or message.get('reasoning_content')
     else:
         data = _request(route, '/responses', dict(
             model=model, input=prompt, max_output_tokens=64, stream=False, store=False), profile)
@@ -483,7 +539,8 @@ def _probe(route, model, profile='default'):
                            if isinstance(item, dict) and isinstance(item.get('content'), list)
                            for part in item['content'] if isinstance(part, dict)
                            and part.get('type') == 'output_text' and isinstance(part.get('text'), str))
-    if not isinstance(text, str) or not text.strip() or route['api_key'] in text:
+    if (not isinstance(text, str) or not text.strip()
+            or (route.get('api_key') and route['api_key'] in text)):
         raise ValueError('Модель не вернула корректный текстовый ответ.')
     text = text.strip()
     return dict(ok=True, model=model, prompt=prompt, reply=text[:400], reply_chars=len(text))
@@ -505,10 +562,10 @@ def _verified(body):
     ids = list(dict.fromkeys(_field(mid) for mid in models))
     if manual and model not in ids:
         ids.append(model)
-    keys = [route['api_key']]
+    keys = [route['api_key']] if route['api_key'] else []
     if old_row:
         keys.append(previous)
-    if model not in ids or any(key and key in s for key in keys for s in [name, route['base_url'], *ids]):
+    if model not in ids or (keys and any(key and key in s for key in keys for s in [name, route['base_url'], *ids])):
         raise ValueError('Проверьте название провайдера и выбранную модель.')
     _probe(route, model, body['profile'])
     row: dict = dict(base_url=route['base_url'], api_mode=route['api_mode'], name=name,
@@ -588,11 +645,14 @@ def save(body) -> dict:
         ref = connector.route_ref(row['id'], row['base_url'] + suffix)
         before = _env(home).get(ref)
         try:
-            profile_store.update_env(home, {ref: key})
+            # Локальный сервер без ключа: .env профиля не трогаем.
+            if key:
+                profile_store.update_env(home, {ref: key})
             try:
                 _persist(rows)
             except ValueError:
-                profile_store.update_env(home, {ref: before})
+                if key:
+                    profile_store.update_env(home, {ref: before})
                 raise
         except OSError:
             raise ValueError('Не удалось сохранить ключ провайдера.') from None

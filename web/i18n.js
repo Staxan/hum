@@ -1,11 +1,11 @@
-/* hum 1.2.1 — переводы панели. Ключ словаря — текст на русском, поэтому
+/* hum 1.3.0 — переводы панели. Ключ словаря — текст на русском, поэтому
    новые языки и строки добавляются здесь, без изменения логики интерфейса. */
 (() => {
   'use strict';
 
   /* [русский, английский, китайский] */
   const PAIRS = [
-    ['hum 1.2.1 — Агенты и провайдеры', 'hum 1.2.1 — Agents and providers', 'hum 1.2.1 — 智能体与提供商'],
+    ['hum 1.3.0 — Агенты и провайдеры', 'hum 1.3.0 — Agents and providers', 'hum 1.3.0 — 智能体与提供商'],
     ['Каталоги', 'Catalogs', '目录'],
     ['＋ Добавить провайдера', '＋ Add provider', '＋ 添加提供商'],
     ['Журнал', 'Journal', '日志'],
@@ -386,7 +386,7 @@
   function set(next) {
     lang = ['ru', 'en', 'zh'].includes(next) ? next : 'en';
     document.documentElement.lang = lang;
-    document.title = tr('hum 1.2.1 — Агенты и провайдеры');
+    document.title = tr('hum 1.3.0 — Агенты и провайдеры');
     walk(document.body);
   }
 

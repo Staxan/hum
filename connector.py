@@ -21,8 +21,10 @@ if __package__:
     from . import portable, profile_store
 else:
     import portable, profile_store
+import ipaddress
 import re
 import hashlib
+import socket
 import tempfile
 import sqlite3
 import subprocess
@@ -90,6 +92,46 @@ def _safe_url(url: Any) -> str:
     return ""
 
 
+def _local_ip(ip: Any) -> bool:
+    """IP из этой машины или частной сети: петля, LAN, link-local."""
+    try:
+        addr = ipaddress.ip_address(str(ip).split('%')[0])
+    except ValueError:
+        return False
+    return not addr.is_unspecified and (addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def is_local_url(url: Any) -> bool:
+    """Адрес локального сервера (Ollama, LM Studio, vLLM) — работает без ключа.
+
+    Локальным считается http/https без логина и параметров, если хост — петля,
+    частный или link-local адрес, либо имя без точки / с суффиксом .local, .lan,
+    .internal, .localhost. Имена, которые не разрешаются в этой среде, всё равно
+    признаются локальными по суффиксу; всё остальное требует публичный адрес и ключ.
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or '').rstrip('.').lower()
+        port = parts.port
+        if (parts.scheme not in ('http', 'https') or not host or parts.username is not None
+                or port == 0 or any(c in url for c in '? #\\') or '%' in host or not url.isascii()):
+            return False
+        try:
+            return _local_ip(ipaddress.ip_address(host))
+        except ValueError:
+            pass
+        if (host == 'localhost' or host.endswith(('.localhost', '.local', '.lan', '.internal'))
+                or '.' not in host):
+            return True
+        addresses = socket.getaddrinfo(host, port or (443 if parts.scheme == 'https' else 80),
+                                       type=socket.SOCK_STREAM)
+        return bool(addresses) and all(_local_ip(a[4][0]) for a in addresses)
+    except (ValueError, OSError, OverflowError):
+        return False
+
+
 def _read_route(config_path: Path) -> Tuple[str, str, str, str]:
     try:
         from ruamel.yaml import YAML
@@ -106,10 +148,29 @@ def _read_route(config_path: Path) -> Tuple[str, str, str, str]:
     return "", "", "", ""
 
 
+def _block_style(node):
+    """Снять flow-стиль у загруженного документа.
+
+    config.yaml может оказаться JSON: ruamel сохранил бы его в фигурных скобках,
+    а компактная запись вида {provider: custom:x} не читается безопасным парсером.
+    """
+    if isinstance(node, (dict, list)):
+        fa = getattr(node, 'fa', None)
+        if fa is not None:
+            fa.set_block_style()
+    if isinstance(node, dict):
+        for value in node.values():
+            _block_style(value)
+    elif isinstance(node, list):
+        for value in node:
+            _block_style(value)
+
+
 def _save_yaml(path, config):
     """Запись без промежуточных копий старых секретов на диске."""
     import io
     from ruamel.yaml import YAML
+    _block_style(config)
     stream = io.StringIO()
     YAML().dump(config, stream)
     _write_private(path, stream.getvalue().encode('utf-8'))
@@ -301,22 +362,24 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
 
     if not isinstance(route, dict) or route.get('profile', profile_id) != profile_id:
         return False, {'error': 'Некорректный маршрут'}
-    url, key, mode = route.get('base_url'), route.get('api_key'), route.get('api_mode')
+    url, key, mode = route.get('base_url'), route.get('api_key') or '', route.get('api_mode')
+    keyless = not key
     if (not isinstance(provider_id, str) or not re.fullmatch(r'[\w.-]{1,128}', provider_id)
             or not isinstance(model_id, str) or not 0 < len(model_id) <= 200
             or not model_id.isprintable() or re.search(r'\s|\$\{', model_id)
             or not isinstance(url, str) or not _safe_url(url) or mode not in ('chat_completions', 'codex_responses')
-            or not isinstance(key, str) or not key or not key.isascii() or not key.isprintable()
-            or ' ' in key or '${' in key):
+            or (key and (not isinstance(key, str) or not key.isascii() or not key.isprintable()
+                         or ' ' in key or '${' in key))
+            or (keyless and not is_local_url(url))):
         return False, {'error': 'Некорректные параметры маршрута'}
 
     undo = {}
     try:
         home = profile_store.home(profile_id)
         path, env = home / 'config.yaml', home / '.env'
-        name = route.get('key_env', route_ref(provider_id, url))
+        name = route.get('key_env', route_ref(provider_id, url)) if key else ''
         # Ссылка должна вести на ключ именно этого профиля, даже в общем Gateway.
-        if 'key_env' in route:
+        if key and 'key_env' in route:
             if (not isinstance(name, str) or not re.fullmatch('[A-Za-z_][A-Za-z_0-9]*', name)
                     or dotenv_values(env, interpolate=False).get(name) != key):
                 raise ValueError
@@ -331,18 +394,23 @@ def apply_route(profile_id: str, model_id: str, provider_id: str, route: dict) -
         # Именованное подключение сохраняет режим Responses для стороннего API.
         alias = f'hum-{provider_id}'
         providers = cfg.setdefault('providers', {})
-        endpoint = dict(base_url=url, api_mode=mode, key_env=name)
-        if (alias in providers and providers[alias].get('key_env') != name
-                and not str(providers[alias].get('key_env', '')).startswith('HUM_ROUTE_')):
+        # Локальный сервер без ключа: key_env не пишем — Hermes подставит no-key-required.
+        endpoint = dict(base_url=url, api_mode=mode)
+        if name:
+            endpoint['key_env'] = name
+        previous = providers.get(alias) if isinstance(providers.get(alias), dict) else {}
+        previous_env = str(previous.get('key_env', '') or '')
+        if alias in providers and previous_env != name and not previous_env.startswith('HUM_ROUTE_'):
             raise ValueError
         providers[alias] = endpoint
         model.update(default=model_id, provider=f'custom:{alias}', **endpoint)
         cfg['model'] = model
-        original = env.read_bytes() if env.exists() else None
-        profile_store.update_env(home, {name: key})
-        undo[env] = original
-        if dotenv_values(env, interpolate=False).get(name) != key:
-            raise ValueError
+        if key:
+            original = env.read_bytes() if env.exists() else None
+            profile_store.update_env(home, {name: key})
+            undo[env] = original
+            if dotenv_values(env, interpolate=False).get(name) != key:
+                raise ValueError
         # Старый YAML может содержать ключи. Снимок нужен только до конца операции.
         undo[path] = path.read_bytes()
         _save_yaml(path, cfg)

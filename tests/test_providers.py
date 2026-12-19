@@ -183,9 +183,10 @@ class Providers(unittest.TestCase):
         self.assertEqual(chi['id'], 'xingchi')
         self.assertEqual(chi['models'], ['m', 'n'])
         self.assertEqual(set(chi), {'id', 'name', 'source', 'models', 'base_url', 'api_mode',
-                                    'enabled', 'editable', 'in_use', 'has_key'})
+                                    'enabled', 'editable', 'in_use', 'has_key', 'local'})
         self.assertTrue(chi['in_use'] and chi['has_key'] and chi['enabled'])
         self.assertFalse(chi['editable'])
+        self.assertFalse(chi['local'])
         self.assertEqual(p.get_route('xingchi', 'demo')['api_key'], 'dummy-secret')
         with self.assertRaises(ValueError):
             p.get_route('unorouter')
@@ -205,8 +206,10 @@ class Providers(unittest.TestCase):
         self.assertIs(self.net.call_args.kwargs['trust_env'], False)
 
     def test_invalid_addresses(self):
-        for url in ('http://api.example.org', 'https://localhost', 'https://127.0.0.1',
-                    'https://[::1]', 'https://user@api.example.org', 'https://api.example.org/?a=b'):
+        # http для публичного адреса, логин и параметры запрещены; локальные адреса
+        # проверяются отдельно в test_local_provider.
+        for url in ('http://api.example.org', 'https://user@api.example.org',
+                    'https://api.example.org/?a=b'):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 p.discover(dict(self.body, base_url=url))
         self.dns.return_value.append((2, 1, 6, '', ('10.0.0.1', 443)))

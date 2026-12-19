@@ -204,7 +204,8 @@ document.addEventListener('click', async (ev) => {
   if (chk) {
     const id = chk.dataset.check, profile = $('#target').value;
     if (!profile) return toast('Выберите агента для проверки', 'err');
-    if (!state.models.find(m => m.id === id)?.is_free && !confirm('Проверка отправит запрос модели. Возможны расходы. Продолжить?')) return;
+    if (!state.models.find(m => m.id === id)?.is_free && !providerById(state.provider)?.local &&
+        !confirm('Проверка отправит запрос модели. Возможны расходы. Продолжить?')) return;
     chk.disabled = true; chk.textContent = 'Проверяю…';
     const res = document.querySelector(`[data-res="${CSS.escape(id)}"]`);
     if (res) res.textContent = '';
@@ -482,7 +483,9 @@ async function openWizard(modelId, agentId) {
           ${state.rules.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}
         </select>
       </label>
-      <div id="wz-fields" hidden></div>` : '<p>Проверка модели может тарифицироваться провайдером.</p>'}
+      <div id="wz-fields" hidden></div>` : `<p>${providerById(provider)?.local
+        ? 'Локальная модель: запрос уйдёт на локальный сервер, плата не взимается.'
+        : 'Проверка модели может тарифицироваться провайдером.'}</p>`}
       <label class="check"><input type="checkbox" id="wz-restart" checked> Перезагрузить Hermes после подключения</label>
       <div class="hint">Перезагрузка затрагивает все gateway сразу — агенты не отвечают 10–30 секунд.</div>
     </div>
@@ -795,9 +798,18 @@ let catalogVersion = 0, agentsVersion = 0;
 const providerById = id => providers.find(p => p.id === id);
 const ordered = () => [...pins.map(providerById).filter(Boolean), ...providers.filter(p => !pins.includes(p.id))];
 const fmt = n => n == null ? '—' : Number(n).toLocaleString('ru-RU');
-const sourceName = p => ({custom:'Пользовательский', builtin:'Из профилей · неполный список', profiles:'Из профилей · неполный список', manual:'Заданы вручную', api:'Список API', catalog:'Каталог UnoRouter'})[p.source] || p.source || '';
+const sourceName = p => p.local ? 'Локальный сервер · без ключа'
+  : ({custom:'Пользовательский', builtin:'Из профилей · неполный список', profiles:'Из профилей · неполный список', manual:'Заданы вручную', api:'Список API', catalog:'Каталог UnoRouter'})[p.source] || p.source || '';
 
-const connected = p => p?.enabled && p.has_key;
+/* Локальный адрес работает без ключа: петля, частная сеть или имя внутри сети. */
+function localHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\./.test(h) || /^10\./.test(h) ||
+    /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+    /\.(local|lan|internal|localhost)$/.test(h) || !h.includes('.');
+}
+
+const connected = p => p?.enabled && (p.has_key || p.local);
 function drawProviders() {
   const list = ordered();
   $('#total').textContent = list.length;
@@ -812,7 +824,7 @@ function drawProviders() {
       <button class="line grow btn plain" data-page="${esc(p.id)}" ${connected(p) ? '' : 'disabled'}>
         <span class="avatar" style="--h:${i % 2 ? 265 : 218}">${esc(p.name[0])}</span>
         <b class="blue">${esc(p.name)}</b><small>${esc(sourceName(p))}</small>
-        ${!p.enabled ? '<small>Выключен</small>' : ''}${!p.has_key ? '<small>Нет ключа</small>' : ''}
+        ${!p.enabled ? '<small>Выключен</small>' : ''}${!p.has_key && !p.local ? '<small>Нет ключа</small>' : ''}
         ${p.in_use ? '<small>Используется</small>' : ''}
         <span class="push">Модели · ${p.id === 'unorouter' ? p.catalogSize ?? p.models?.length ?? '—' : p.models?.length ?? '—'}</span><span>Агенты · ${count}</span>
       </button>
@@ -1143,6 +1155,7 @@ $('#dense').onclick = () => density(!$('#cards').classList.contains('dense'));
 const presets = [
   {name:'UnoRouter', base_url:'https://api.unorouter.com/v1', api_mode:'chat_completions'},
   {name:'Xingchi', base_url:'https://api.xingchiapi.com/v1', api_mode:'codex_responses'},
+  {name:'Ollama (локально)', base_url:'http://localhost:11434/v1', api_mode:'chat_completions'},
 ];
 $('#add').onclick = () => providerWizard();
 function providerWizard(edit) {
@@ -1161,7 +1174,8 @@ function providerWizard(edit) {
       <label class="field">Название<input id="nm" maxlength="32" placeholder="Мой провайдер"></label>
       <label class="field">Базовый URL<input id="url" type="url" placeholder="https://api.example.com/v1"></label>
       <label class="field">Протокол<select id="mode"><option value="chat_completions">OpenAI · Chat Completions</option><option value="codex_responses">OpenAI · Responses</option></select></label>
-      <label class="field">API-ключ<input id="key" type="password" autocomplete="off"></label>
+      <label class="field">API-ключ<input id="key" type="password" autocomplete="off" placeholder="Для локального сервера не нужен"></label>
+      <small class="muted">Локальный сервер (Ollama, LM Studio, vLLM) подключается без ключа — укажите адрес вида http://192.168.1.108:11434/v1.</small>
       <label><input type="checkbox" id="model-only"> Ключ только для проверяемой модели</label>
     </section>
     <section><h2>Список моделей</h2>
@@ -1246,10 +1260,12 @@ function providerWizard(edit) {
         if (!name || providers.some(p => p.id !== edit?.id && p.name.toLowerCase() === name.toLowerCase())) throw Error('Укажите уникальное название');
         let url;
         try { url = new URL(base_url); } catch {}
-        if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
-          throw Error('Нужен HTTPS-адрес без ключей и параметров');
-        if (!draft.api_key && !edit?.has_key) throw Error('Укажите API-ключ');
-        if (!draft.api_key && base_url !== edit.base_url) throw Error('При изменении адреса укажите новый ключ API');
+        if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+          throw Error('Нужен адрес http(s) без ключей и параметров');
+        const local = localHost(url.hostname);
+        if (url.protocol === 'http:' && !local) throw Error('HTTP допускается только для локального адреса');
+        if (!draft.api_key && !local && !edit?.has_key) throw Error('Укажите API-ключ');
+        if (!draft.api_key && !local && base_url !== edit.base_url) throw Error('При изменении адреса укажите новый ключ API');
       } else if (step === 2) {
         const ids = manual ? $('#ids').value.split(/\s+/) : (await request('models', draft)).models;
         models = [...new Set((ids || []).filter(Boolean))];

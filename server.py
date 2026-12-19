@@ -119,6 +119,11 @@ def public_provider(pid):
         if provider['id'] == pid:
             if not provider.get('enabled', True):
                 raise ValueError('Провайдер отключён')
+            if provider.get('local'):
+                # Модели из профилей плюс то, что сейчас отдаёт сам локальный сервер.
+                known = list(provider.get('models') or [])
+                extra = [mid for mid in providers.local_discover(pid) if mid not in known]
+                provider = dict(provider, models=known + extra)
             return provider
     raise ValueError('Неизвестный провайдер')
 
@@ -126,7 +131,13 @@ def public_provider(pid):
 def provider_catalog(pid, force=False):
     if pid == 'unorouter':
         return get_catalog(force=force)
-    return dashboard.catalog_for(public_provider(pid))
+    provider = public_provider(pid)
+    data = dashboard.catalog_for(provider)
+    if provider.get('local'):
+        # Пометка, что список моделей дополнен ответом запущенного локального сервера.
+        from_profile = next((r['models'] for r in providers.list_public() if r['id'] == pid), [])
+        data['sources']['local_server'] = any(m['id'] not in from_profile for m in data['models'])
+    return data
 
 
 def connect(profile_id, model_id, pid, restart=False, rule_id=None, api_key=None):
@@ -160,7 +171,8 @@ def connect(profile_id, model_id, pid, restart=False, rule_id=None, api_key=None
 def agent_list(days):
     index = providers.route_index()
     agents = connector.list_profiles()
-    provider_ids = [row['id'] for row in providers.list_public()]
+    public_rows = providers.list_public()
+    provider_ids = [row['id'] for row in public_rows]
     for agent in agents:
         url = str(agent.pop('base_url', '') or '').rstrip('/')
         pid = str(agent.get('provider') or '').removeprefix('custom:')
@@ -172,6 +184,11 @@ def agent_list(days):
         elif urlparse(url).hostname == 'api.xingchiapi.com':
             pid = 'xingchi'
         agent['provider_id'] = pid
+        if pid not in provider_ids:
+            # Нативное подключение из профиля (например, providers.ollama) узнаём по имени.
+            pid = next((row['id'] for row in public_rows
+                        if row['name'].lower() == pid.lower()), pid)
+            agent['provider_id'] = pid
         # Какие провайдеры уже имеют ключ в этом профиле (для мастера подключения).
         agent['keys'] = {name: providers.profile_has_key(agent['id'], name) for name in provider_ids}
         agent['running'] = connector.gateway_running(agent['id'])
@@ -185,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.2.1"
+    server_version = "hum/1.3.0"
 
     def parse_request(self):
         if not super().parse_request():
@@ -291,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({'ok': False, 'error': 'GitHub недоступен'}, 502)
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.2.1', 'has_key': bool(api_key())})
+                                    'version': '1.3.0', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
