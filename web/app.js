@@ -29,8 +29,12 @@ function fmtCtx(n) {
 }
 function fmtPrice(v) {
   if (v === null || v === undefined) return '—';
-  if (v === 0) return '$0';
-  return '$' + Number(v).toFixed(2).replace(/\.00$/, '');
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  if (n === 0) return '$0';
+  // Суммы ниже цента за 1M токенов: два знака после точки съедают цену.
+  if (n >= 1) return '$' + (Math.round(n * 100) / 100).toString();
+  return '$' + Number(n.toPrecision(3)).toString();
 }
 function fmtDate(ts) {
   if (!ts) return '—';
@@ -58,25 +62,27 @@ async function loadCatalog(refresh) {
   const sub = $('#sub');
   sub.textContent = refresh ? 'Обновляю цены и доступность…' : 'Загружаю каталог…';
   try {
-    // Каталог собирается из двух источников (страница + API) — это 20-30 секунд,
+    // Каталог собирается из нескольких источников, а цены a6api — по модели,
     // поэтому таймаут заведомо больше: обрыв на середине выглядит как пустой каталог.
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 180000);
+    const timer = setTimeout(() => ctrl.abort(), 300000);
     const r = await fetch('/api/catalog?provider=' + encodeURIComponent(provider) + (refresh ? '&refresh=1' : ''), { signal: ctrl.signal });
     clearTimeout(timer);
     const data = await r.json();
     if (version !== catalogVersion) return;
     if (!r.ok || data.error) throw Error(data.error || 'HTTP ' + r.status);
     state.models = data.models || [];
-    if (provider === 'unorouter') providerById(provider).catalogSize = state.models.length;
+    const meta = providerById(provider);
+    if (meta) meta.catalogSize = state.models.length;
     state.favs = new Set(data.favorites || []);
     const src = data.sources || {};
     const bits = [`${state.models.length} моделей`];
-    if (provider !== 'unorouter') bits.push(sourceName(providerById(provider)));
-    else if (src.page_metadata) bits.push('цены UnoRouter');
-    else if (!data.stale) bits.push('цены сейчас недоступны');
+    // Источник цен выбирает адаптер на сервере; подпись показывает его имя.
+    if (src.price_source) bits.push('цены ' + src.price_source);
+    else bits.push(sourceName(meta));
     if (src.api_models) bits.push('список API');
     if (data.stale) bits.push('⚠ показаны прошлые данные');
+    if (src.errors && src.errors.length) bits.push('источник недоступен');
     sub.textContent = bits.join(' · ');
     fillVendors();
     render();
@@ -140,6 +146,23 @@ function visible() {
 }
 
 /* ── отрисовка ─────────────────────────────────────────────────────── */
+// Число каналов по-русски: 1 канал, 2 канала, 5 каналов.
+function channelsWord(n) {
+  const lastTwo = n % 100, last = n % 10;
+  if (lastTwo >= 11 && lastTwo <= 14) return n + ' каналов';
+  if (last === 1) return n + ' канал';
+  if (last >= 2 && last <= 4) return n + ' канала';
+  return n + ' каналов';
+}
+// Подпись «от $X · N каналов» для минимальной цены среди каналов.
+function fromLabel(m) {
+  if (!m.price_from || !m.channels) return '';
+  const token = m.input_price != null;
+  const price = token ? m.input_price : m.per_request_price;
+  if (price == null) return '';
+  return `от ${fmtPrice(price)}${token ? '' : ' / запрос'} · ${channelsWord(m.channels)}`;
+}
+
 function row(m) {
   const isFav = state.favs.has(m.id);
   const dIn = (m.input_price != null && m.original_input_price && m.original_input_price > m.input_price)
@@ -149,6 +172,9 @@ function row(m) {
   const tags = (m.is_free ? '<span class="tag free">free</span>' : '') +
     (m.supports_tools ? '<span class="tag">tools</span>' : '') +
     (m.is_reasoning ? '<span class="tag">reasoning</span>' : '');
+  const from = fromLabel(m);
+  const mainPrice = m.input_price != null ? fmtPrice(m.input_price)
+    : m.per_request_price != null ? fmtPrice(m.per_request_price) + ' / запрос' : '—';
   return `<tr data-id="${esc(m.id)}" class="${isFav ? 'fav-row' : ''}">
     <td class="c-fav"><button class="star ${isFav ? 'on' : ''}" data-fav="${esc(m.id)}" title="В избранное">★</button></td>
     <td>
@@ -156,7 +182,7 @@ function row(m) {
       <div>${tags} <span class="blue">${state.agents.filter(a => a.provider_id === state.provider && a.model === m.id).map(a => esc(a.label || a.id)).join(', ')}</span></div>
     </td>
     <td class="vendor">${esc(m.vendor || '—')}</td>
-    <td class="price">${fmtPrice(m.input_price)}${dIn}</td>
+    <td class="price">${mainPrice}${from ? `<span class="from">${from}</span>` : ''}${dIn}</td>
     <td class="price">${fmtPrice(m.output_price)}${dOut}</td>
     <td class="price">${fmtCtx(m.context_window)}</td>
     <td><span class="dot ${m.online ? 'on' : 'off'}"></span>${m.online == null ? 'не проверена' : m.online ? 'доступна' : 'недоступна'}</td>

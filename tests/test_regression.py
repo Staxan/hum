@@ -17,24 +17,32 @@ server = importlib.import_module('hum.server')
 
 class RegressionTests(unittest.TestCase):
     def test_public_catalog_without_prices(self):
-        body = json.dumps({'data': [{'id': 'sample:free'}]})
-        with patch.object(catalog, '_get', return_value=(True, body)) as request:
-            with patch.object(catalog, 'fetch_page_metadata', return_value=(False, 'HTTP 403')):
-                ok, result = catalog.merge_catalog('')
-        self.assertTrue(ok)
-        self.assertEqual(result['models'][0]['id'], 'sample:free')
-        self.assertIsNone(result['models'][0]['input_price'])
-        self.assertNotIn('Authorization', request.call_args.args[1])
+        # Каталог с ценами недоступен, но список моделей API работает:
+        # показываем модели с пустой ценой, а не пустую панель.
+        api = {'data': [{'id': 'sample:free', 'owned_by': 'Example'}]}
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'HERMES_HOME': home}):
+            with patch.object(catalog, '_get_json', side_effect=[
+                    (False, 'HTTP 503'), (True, api)]), patch.object(
+                    catalog.UnorouterSource, '_meta', return_value=None):
+                data = catalog.catalog_for({'id': 'unorouter', 'models': []})
+        self.assertEqual(data['models'][0]['id'], 'sample:free')
+        self.assertIsNone(data['models'][0]['input_price'])
+        self.assertTrue(data['sources']['api_models'])
 
     def test_prices_preserved_in_merged_catalog(self):
-        model = catalog._flatten_model({'model_name': 'sample', 'input_price': 0.5, 'output_price': 2})
-        with patch.object(catalog, 'fetch_page_metadata', return_value=(True, [model])), patch.object(
-            catalog, 'fetch_models', return_value=(True, [{'id': 'sample', 'vendor': 'Example'}])
-        ):
-            ok, result = catalog.merge_catalog('')
-        self.assertTrue(ok and result['sources']['page_metadata'])
-        self.assertEqual(result['models'][0]['input_price'], 0.5)
-        self.assertEqual(result['models'][0]['vendor'], 'Example')
+        # Цены приходят из публичного каталога UnoRouter уже в $/1M.
+        public = {'models': [{'model_name': 'sample', 'vendor': 'Example',
+                              'input_price': 0.5, 'output_price': 2}]}
+        api = {'data': [{'id': 'sample', 'owned_by': 'Example'}]}
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'HERMES_HOME': home}):
+            with patch.object(catalog, '_get_json', side_effect=[
+                    (True, public), (True, api)]), patch.object(
+                    catalog.UnorouterSource, '_meta', return_value={'context_window': 128000}):
+                data = catalog.catalog_for({'id': 'unorouter', 'models': []})
+        self.assertEqual(data['models'][0]['input_price'], 0.5)
+        self.assertEqual(data['models'][0]['vendor'], 'Example')
+        self.assertEqual(data['models'][0]['context_window'], 128000)
+        self.assertEqual(data['sources']['price_source'], 'UnoRouter')
 
     def test_only_selected_config_is_changed(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'HERMES_HOME': directory}):
@@ -74,14 +82,16 @@ class RegressionTests(unittest.TestCase):
         self.assertTrue(result['operation_id'])
         start.assert_called_once()
 
-    def test_catalog_keeps_previous_prices_when_page_fails(self):
-        result = lambda price, metadata: (True, {
-            'models': [{'id': 'sample', 'input_price': price}], 'sources': {'page_metadata': metadata},
-        })
-        with patch.object(server, '_CATALOG_CACHE', {'at': 0, 'data': None}), patch.object(
-            catalog, 'merge_catalog', side_effect=[result(0.5, True), result(None, False)]
-        ):
-            server.get_catalog(force=True)
-            data = server.get_catalog(force=True)
+    def test_catalog_keeps_previous_prices_when_source_fails(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'HERMES_HOME': home}):
+            public = {'models': [{'model_name': 'sample', 'input_price': 0.5}]}
+            api = {'data': [{'id': 'sample'}]}
+            with patch.object(catalog, '_get_json', side_effect=[
+                    (True, public), (True, api)]), patch.object(
+                    catalog.UnorouterSource, '_meta', return_value=None):
+                first = server.get_catalog(force=True)
+            with patch.object(catalog, '_get_json', return_value=(False, 'HTTP 503')):
+                data = server.get_catalog(force=True)
+        self.assertEqual(first['models'][0]['input_price'], 0.5)
         self.assertTrue(data['stale'])
         self.assertEqual(data['models'][0]['input_price'], 0.5)

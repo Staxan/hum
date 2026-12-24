@@ -1,6 +1,6 @@
 name: hum
-version: 1.3.0
-description: "Управление моделями и провайдерами Hermes, обзор агентов и правила UnoRouter."
+version: 2.0.0
+description: "Управление моделями и провайдерами Hermes, единый каталог цен и правила UnoRouter."
 author: "Staxan"
 kind: backend
 platforms:

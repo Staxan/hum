@@ -37,11 +37,8 @@ PORT = int(os.environ.get("HUM_PORT", "8780"))
 # После установки файлы плагина находятся в его корне, рядом с каталогом web/.
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
-# Кэш каталога: цены у UnoRouter обновляются редко, а страница тяжёлая.
-_CATALOG_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
-_CATALOG_TTL = 300.0
-_CATALOG_LOCK = threading.Lock()
-# Межпроцессная блокировка HTTP-сервера. Дескриптор хранится глобально,
+# Кэш каталога ведёт catalog.py (диск + TTL на источник); здесь только
+# межпроцессная блокировка HTTP-сервера. Дескриптор хранится глобально,
 # иначе lock снялся бы после выхода из start().
 _SERVER_LOCK_HANDLE = None
 
@@ -68,30 +65,13 @@ def api_key() -> str:
 
 
 def get_catalog(force: bool = False) -> Dict[str, Any]:
-    """Каталог из кэша либо свежая загрузка."""
-    with _CATALOG_LOCK:
-        now = time.time()
-        if not force and _CATALOG_CACHE["data"] and now - _CATALOG_CACHE["at"] < _CATALOG_TTL:
-            return _CATALOG_CACHE["data"]
-        ok, data = catalog.merge_catalog("")
-        if not ok or not data.get("models"):
-            # Отдаём прошлый каталог, если он есть: интерфейс не должен пустеть.
-            if _CATALOG_CACHE["data"]:
-                stale = dict(_CATALOG_CACHE["data"])
-                stale["stale"] = True
-                return stale
-            return {"models": [], "sources": {"page_metadata": False, "api_models": False,
-                                              "errors": data.get("sources", {}).get("errors", []) if ok else [str(data)]}}
-        # Страница UnoRouter недоступна — сохраняем прошлые цены: строка каталога
-        # с ценой полезнее, чем строка без цены.
-        previous = _CATALOG_CACHE["data"]
-        if previous and not data["sources"]["page_metadata"]:
-            old = {row["id"]: row for row in previous["models"]}
-            data["models"] = [old.get(row["id"], row) for row in data["models"]]
-            data["stale"] = bool(previous["sources"]["page_metadata"] or previous.get("stale"))
-        _CATALOG_CACHE["at"] = now
-        _CATALOG_CACHE["data"] = data
-        return data
+    """Каталог UnoRouter: вход для правил watcher и прежних вызовов."""
+    provider = {"id": "unorouter", "name": "UnoRouter",
+                "base_url": catalog.API_BASE, "models": []}
+    data = catalog.catalog_for(provider, force=force)
+    if data is None:
+        return {"models": [], "sources": {"errors": ["Нет источника цен UnoRouter"]}}
+    return data
 
 
 def invoke_get(path: str) -> tuple[int, Dict[str, Any]]:
@@ -129,15 +109,18 @@ def public_provider(pid):
 
 
 def provider_catalog(pid, force=False):
-    if pid == 'unorouter':
-        return get_catalog(force=force)
     provider = public_provider(pid)
-    data = dashboard.catalog_for(provider)
     if provider.get('local'):
+        data = dashboard.catalog_for(provider)
         # Пометка, что список моделей дополнен ответом запущенного локального сервера.
         from_profile = next((r['models'] for r in providers.list_public() if r['id'] == pid), [])
         data['sources']['local_server'] = any(m['id'] not in from_profile for m in data['models'])
-    return data
+        return data
+    # Единый путь: адаптер источника цен по провайдеру (реестр catalog.SOURCES).
+    data = catalog.catalog_for(provider, force=force)
+    if data is not None:
+        return data
+    return dashboard.catalog_for(provider)
 
 
 def connect(profile_id, model_id, pid, restart=False, rule_id=None, api_key=None):
@@ -202,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(self.server, ThreadingHTTPServer):
             raise TypeError('hum требует ThreadingHTTPServer')
         return self.server.server_port
-    server_version = "hum/1.3.0"
+    server_version = "hum/2.0.0"
 
     def parse_request(self):
         if not super().parse_request():
@@ -308,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({'ok': False, 'error': 'GitHub недоступен'}, 502)
         if route == '/api/health':
             return self._send_json({'ok': True, 'port': self.listener_port,
-                                    'version': '1.3.0', 'has_key': bool(api_key())})
+                                    'version': '2.0.0', 'has_key': bool(api_key())})
         if route == "/api/operations/restart":
             operation_id = (query.get("id", [""])[0] or "").strip()
             if not operation_id:
