@@ -34,6 +34,29 @@ HOST = "127.0.0.1"
 # служебные порты Hermes (webhook, line, gateway-профили), и плагин получил бы чужой сокет.
 PORT = int(os.environ.get("HUM_PORT", "8780"))
 
+
+def allowed_hosts(port: int) -> set[str]:
+    """Допустимые значения заголовка Host для входящих запросов.
+
+    По умолчанию — только локальные (localhost:PORT, 127.0.0.1:PORT). Дополнительные
+    адреса, например LAN-адрес ВМ для доступа с хостовой машины, перечисляются через
+    запятую в переменной окружения HUM_PUBLIC_HOSTS: «192.168.1.140» или
+    «192.168.1.140:8780». Проверка Host остаётся: чужой домен, направленный на
+    127.0.0.1 (DNS rebinding), получит 403.
+    """
+    allowed = {f"{name}:{port}" for name in ("localhost", "127.0.0.1")}
+    for item in os.environ.get("HUM_PUBLIC_HOSTS", "").split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        name, _, item_port = item.partition(":")
+        if item_port and item_port != str(port):
+            continue
+        if name:
+            allowed.add(f"{name}:{port}")
+    return allowed
+
+
 # После установки файлы плагина находятся в его корне, рядом с каталогом web/.
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -192,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         host = self.headers.get('Host', '').lower()
         origin = self.headers.get('Origin')
-        if host not in {f'{name}:{self.listener_port}' for name in ('localhost', '127.0.0.1')} or (
+        if host not in allowed_hosts(self.listener_port) or (
                 origin and origin != 'http://' + host):
             self.send_error(403)
             return False
